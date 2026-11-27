@@ -70,12 +70,17 @@ test("installed dsh browser loader consumes actual host-served, revisioned sibli
 	const context = vm.createContext(sandbox);
 	vm.runInContext(readFileSync(join(installed, "lib/client.js"), "utf8"), context);
 	const moduleExports = bootstrap.factory(() => { throw new Error("unexpected bootstrap dependency"); });
+	// Accept the loader's export-table and iterable-registration contracts.
+	const staticModules = {
+		react: React,
+		*[Symbol.iterator]() { yield { id: "react", factory: () => React }; },
+	};
 	const target = { mode: "queue", pendingQueue: [] }; target.load = value => target.pendingQueue.push(value);
 	sandbox.window.__ModuleLoader__ = target;
 	vm.runInContext(readFileSync(join(root, "lib/client.js"), "utf8"), context);
 	const system = moduleExports.createClientModuleSystem(target, { id: "@deepseek-ai/dsh-client-modules", exports: moduleExports }, {
 		boot: { rev: "graph", release: { version: "contract" }, entries: [{ id: "dsh-btw", rev: "contract-rev", url: "plugins/??dsh-btw/client.js&rev=contract-rev" }], batches: [{ phase: "application", rev: "contract-rev", url: "plugins/??dsh-btw/client.js&rev=contract-rev", entries: ["dsh-btw"] }] },
-		staticModules: { react: React },
+		staticModules,
 		loadBundle(url) {
 			requests.push(url);
 			const task = (async () => {

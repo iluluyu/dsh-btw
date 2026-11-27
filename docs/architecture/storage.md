@@ -2,7 +2,7 @@
 
 ## 范围
 
-当前适配器识别 dsh `0.2.2-rc.1` 和 `0.2.2-rc.3` 的默认 JSONL 实现；rc.3 已在 Linux Web 和 Windows 桌面端验证。它绑定了安装版 `dsh-session-persistence-jsonl`、`dsh-agent-loop`、`dsh-home-paths` 的版本及运行时后端标识；不是通用删除 API。自定义根目录、未知后端和其他版本会在创建前拒绝临时聊天，侧问仍可使用。
+侧问和原生临时聊天按实际存储能力判断兼容性，兼容的 DSH 升级沿用现有配置。启动时验证活动 JSONL 后端的身份和默认根目录，并在系统临时目录挂载同一个 JSONL 插件，写入两个空的合成会话头来验证有工作区和无工作区的存储布局。合成工作区与探测用存储根分别创建在临时目录中。清理前仍核对会话 ID、工作目录、实际存储位置和目录身份。恢复记录中的后端版本用于诊断。原生临时聊天另行验证宿主的投影缓存格式与拒写路由。
 
 默认根目录由活动安装的 `dshHomePath("sessions")` 获取，不猜测 home：
 
@@ -52,7 +52,7 @@ $DSH_HOME/.btw-native-workspace-records/          # workspace 注册/意图 side
 
 ## 验证
 
-`test/host-features.test.js` 使用隔离存储及故障注入，覆盖 dispose/创建/登记/删除失败、并发 close/send、pending 无 location、目录替换、后端更换、未知版本、PID 复用、恢复与普通会话哨兵。
+`test/host-features.test.js` 使用隔离存储及故障注入，覆盖 dispose/创建/登记/删除失败、并发 close/send、pending 无 location、目录替换、后端更换、跨版本恢复、目录布局变更、PID 复用与普通会话哨兵。
 
 `node scripts/smoke-isolated.mjs` 启动真实安装版宿主，仅在临时 HOME/DSH_HOME 验证认证围栏、工作区/无工作区 open/poll/close、物理文件与 version 2 记录删除及延迟复查；不调用模型。Node loopback 网络守卫不是 OS 网络沙箱。
 

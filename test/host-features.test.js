@@ -7,8 +7,10 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { Context } from "@deepseek-ai/cordis";
+import { installJsonlProbeFixture } from "./fixtures/jsonl-probe.mjs";
 import { BACKEND, DenyMarkers, NativeCacheBackend } from "../lib/native-cache.js";
 
 // Everything, including the rc.1 install anchor, lives under an isolated home.
@@ -27,9 +29,10 @@ function packageFixture(name, source = "export default {};") {
 	writeFileSync(join(dir, "index.js"), source);
 	return dir;
 }
-for (const name of ["dsh-persona", "dsh-tool-bash", "dsh-tool-fs", "dsh-tool-fs-search", "dsh-skill-filesystem", "dsh-tool-skill", "dsh-session-persistence-jsonl", "dsh-agent-loop"]) {
+for (const name of ["dsh-persona", "dsh-tool-bash", "dsh-tool-fs", "dsh-tool-fs-search", "dsh-skill-filesystem", "dsh-tool-skill", "dsh-agent-loop"]) {
 	packageFixture(name, `export default { name: ${JSON.stringify(name)} };`);
 }
+const jsonlFixture = installJsonlProbeFixture(packageFixture);
 packageFixture("dsh-agent", 'export const installModelSelection = () => {};');
 packageFixture("dsh-home-paths", 'import { join } from "node:path"; export const dshHomePath = (...s) => join(process.env.DSH_HOME, ...s);');
 writeFileSync(anchor, JSON.stringify({ name: "mock-dsh", version: "0.2.2-rc.1" }));
@@ -324,16 +327,6 @@ test("transient native capability initialization is retryable without a service 
 	const second = await f.h.call("nativeOpen", {});
 	assert.equal(second.ok, true, JSON.stringify(second));
 	assert.equal((await f.h.call("nativeClose", second.value)).ok, true);
-	await f.finish();
-});
-
-test("native open refuses mismatched supported storage generations", async () => {
-	const f = await fixtureNative();
-	f.gate.runtime = "0.2.2-rc.3";
-	const result = await f.h.call("nativeOpen", {});
-	assert.equal(result.ok, false);
-	assert.match(result.error.message, /native 存储版本/);
-	assert.equal(f.createOptions.length, 0);
 	await f.finish();
 });
 
@@ -791,20 +784,21 @@ test("native orphan recovery checks owner/inodes, cleans JSONL before workspace,
 	// owned inode remain, but the final registry-ID binding never published.
 	rmSync(join(root, ".btw-native-workspace-records", `${id}.registry`));
 	nativeArchived.add(id); nativePinned.add(id);
+	nativeArchived.add("foreign-archive"); nativePinned.add("foreign-pin");
 	for (const dir of [".btw-native-records", ".btw-native-workspace-records"]) {
 		const path = join(root, dir, `${id}.json`), record = JSON.parse(readFileSync(path, "utf8"));
 		record.owner.bootId = "00000000-0000-0000-0000-000000000000"; // prior boot, as in existing recovery tests
 		writeFileSync(path, JSON.stringify(record));
 	}
-	const recovered = await fixtureNative();
-	recovered.gate.runtime = "0.2.2-rc.3";
+	const gateOptions = { bindingPending: true };
+	const recovered = await fixtureNative(gateOptions);
 	const mismatch = await recovered.h.call("nativeOpen", {});
 	assert.equal(mismatch.ok, false);
-	assert.match(mismatch.error.message, /native 存储版本/);
-	assert.equal(existsSync(nativeDir(id)), true, "mixed versions must not recover JSONL");
-	assert.equal(existsSync(nativeWorkspace(id)), true, "mixed versions must not recover workspaces");
+	assert.match(mismatch.error.message, /宿主缓存正在初始化/);
+	assert.equal(existsSync(nativeDir(id)), true, "an unbound gate must not recover JSONL");
+	assert.equal(existsSync(nativeWorkspace(id)), true, "an unbound gate must not recover workspaces");
 	assert.equal(existsSync(join(root, ".btw-native-records", `${id}.json`)), true);
-	recovered.gate.runtime = "0.2.2-rc.1";
+	gateOptions.bindingPending = false;
 	const fresh = await recovered.h.call("nativeOpen", {});
 	assert.equal(fresh.ok, true, JSON.stringify(fresh));
 	assert.equal(existsSync(nativeDir(id)), false);
@@ -1192,6 +1186,7 @@ test("temporary on-demand prepares bounded evidence, fails without fallback, and
 async function makeOrphan(owner, extra = {}) {
 	const id = randomUUID(), project = join(root, "sessions", "_no-cwd"), dir = join(project, id);
 	mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "session.v4.jsonl.zstd"), "orphan");
+	mkdirSync(recordRoot, { recursive: true });
 	const record = { version: 2, kind: "btw-default-jsonl-temp", backend: "jsonl", runtime: "0.2.2-rc.1", id, cwd: null,
 		root: join(root, "sessions"), rootIdentity: dirIdentity(join(root, "sessions")), projectIdentity: dirIdentity(project), dirIdentity: dirIdentity(dir), owner, ...extra };
 	writeFileSync(recordPath(id), JSON.stringify(record));
@@ -1224,21 +1219,21 @@ test("startup recovery preserves live owners and legacy/malformed records; recla
 	assert.equal(readFileSync(malformed, "utf8"), "{");
 });
 
-test("rc.3 recovers rc.1 records and preserves unknown-runtime records", async () => {
-	const packages = ["dsh-session-persistence-jsonl", "dsh-agent-loop", "dsh-home-paths"].map(name => join(dirname(anchor), "node_modules", "@deepseek-ai", name, "package.json"));
-	const originals = packages.map(path => readFileSync(path, "utf8"));
+test("compatible upgraded JSONL recovers valid records from other versions", async () => {
+	const path = join(jsonlFixture, "package.json");
+	const original = readFileSync(path, "utf8");
 	const owner = { ...ownerFor(process.pid), startTicks: "0" };
 	const old = await makeOrphan(owner);
 	const unknown = await makeOrphan(owner, { runtime: "0.2.2-rc.99" });
 	try {
-		packages.forEach((path, i) => writeFileSync(path, originals[i].replace("0.2.2-rc.1", "0.2.2-rc.3")));
+		writeFileSync(path, original.replace("0.2.2-rc.1", "0.9.0"));
 		await triggerRecovery();
 		assert.equal(existsSync(old.dir), false);
 		assert.equal(existsSync(recordPath(old.id)), false);
-		assert.equal(existsSync(unknown.dir), true);
-		assert.equal(existsSync(recordPath(unknown.id)), true);
+		assert.equal(existsSync(unknown.dir), false);
+		assert.equal(existsSync(recordPath(unknown.id)), false);
 	} finally {
-		packages.forEach((path, i) => writeFileSync(path, originals[i]));
+		writeFileSync(path, original);
 		rmSync(unknown.dir, { recursive: true, force: true });
 		rmSync(recordPath(unknown.id), { force: true });
 	}
@@ -1321,21 +1316,23 @@ test("record publication and filesystem deletion faults fail safely and remain r
 	await closed(retry, retryId); assert.equal(retry.disposals(), 1); await retry.h.cleanup();
 });
 
-test("unsupported or mixed installation versions are rejected before agent creation", async () => {
-	const path = join(dirname(anchor), "node_modules", "@deepseek-ai", "dsh-agent-loop", "package.json");
-	const original = readFileSync(path, "utf8");
-	writeFileSync(path, original.replace("0.2.2-rc.1", "0.2.2-rc.2"));
+test("changed JSONL directory layouts are rejected before creating or recovering user sessions", async () => {
+	const { setChangedLayout } = await import(pathToFileURL(join(jsonlFixture, "index.js")).href);
+	const orphan = await makeOrphan({ ...ownerFor(process.pid), startTicks: "0" });
+	setChangedLayout(true);
 	try {
 		const f = fixtureTemp();
-		assert.equal((await f.h.call("open", {})).ok, false);
+		const result = await f.h.call("open", {});
+		assert.equal(result.ok, false);
+		assert.match(result.error.message, /会话目录布局已改变/);
 		assert.equal(f.creations(), 0);
+		assert.equal(existsSync(orphan.dir), true);
+		assert.equal(existsSync(recordPath(orphan.id)), true);
 		await f.h.cleanup();
-		writeFileSync(path, original.replace("0.2.2-rc.1", "0.2.2-rc.3"));
-		const mixed = fixtureTemp();
-		assert.equal((await mixed.h.call("open", {})).ok, false);
-		assert.equal(mixed.creations(), 0);
-		await mixed.h.cleanup();
-	} finally { writeFileSync(path, original); }
+	} finally {
+		setChangedLayout(false);
+		await triggerRecovery();
+	}
 });
 
 const allPayload = transcript => ({ contextMode: "all", transcript, parentSessionId: "parent",

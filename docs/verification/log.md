@@ -1,5 +1,12 @@
 # 本地验证记录
 
+## BTW 在 DSH 0.2.3-alpha.2 上的存储兼容
+
+- 用模拟升级验证能力检查：更换 JSONL 包版本后，相同布局下仍可开启临时会话并恢复有完整归属记录的旧会话；变更布局时，在创建实际会话前拒绝，并保留待恢复文件。
+- 本机 DSH Web 和 Chromium 使用环回测试模型。从输入框旁的「顺便问」和 `/btw` 分别进入，发送合成问题，收到含可展开引用的完整回复。关闭后核对本次会话文件和恢复记录均已清理。[侧问收发](dsh-0.2.3-alpha.2/side-question.png)
+- `node scripts/smoke-on-demand-browser.mjs --native-draft` 验证普通草稿进出临时聊天、原生输入框发送、同一会话显示完整回复，以及退出后清理会话文件和两类恢复记录。`--supplement`、`--scroll` 和 `--retry` 也通过。[原生回复](dsh-0.2.3-alpha.2/native-reply.png) · [退出后](dsh-0.2.3-alpha.2/native-closed.png)
+- `npm run check` 与 `npm test`（332 项）通过。DSH `0.2.3-alpha.2` 和 `0.2.2-rc.5` 都通过 `node scripts/smoke-isolated.mjs`，后者也复跑了原生临时聊天的浏览器测试。日常 Web profile 已成功启动，并解析到本地 BTW checkout。
+
 ## BTW：普通输入框和原生临时聊天之间保留草稿
 
 - 仅接续纯文字。进入时读取当前普通会话的未发送草稿；退出时把临时输入框里的未发送内容带回。切换不发送，不覆盖目标会话已有且不同的草稿；附件、引用和正在提交的输入不迁移。

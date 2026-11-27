@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Isolated browser E2E for btw on-demand context (按需引用当前对话) on dsh 0.2.2-rc.5.
+// Isolated browser E2E for btw on-demand context (按需引用当前对话).
 // No real provider/account/production profile: a loopback OpenAI-compatible SSE
 // stub answers every model call, an isolated HOME hosts dsh web, and a system
 // Chromium is driven over raw CDP using a clean temporary browser profile.
@@ -17,7 +17,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -198,7 +198,7 @@ await new Promise((resolve) => stub.listen(0, '127.0.0.1', resolve));
 const stubPort = stub.address().port;
 mile(`stub: OpenAI-compatible SSE server on 127.0.0.1:${stubPort}`);
 
-// ── isolated dsh web (rc.5) with local provider + btw patch ─────────────────
+// ── isolated dsh web with local provider + btw patch ───────────────────────
 root = await mkdtemp(join(tmpdir(), 'btw-demand-e2e-'));
 const env = {
 	PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root,
@@ -227,7 +227,7 @@ await writeFile(guard, [
 ].join('\n'));
 env.NODE_OPTIONS = `--require=${guard}`;
 const version = await promisify(execFile)(DSH_BIN, ['--version'], { cwd: root, env, timeout: 15000 });
-assert.match(version.stdout.trim(), /(?:^|\s)0\.2\.2-rc\.5$/, `expected dsh 0.2.2-rc.5, got ${version.stdout.trim()}`);
+assert.ok(version.stdout.trim(), 'dsh version is missing');
 mile(`ok: dsh ${version.stdout.trim()}`);
 
 const plugin = fileURLToPath(new URL('../lib/index.js', import.meta.url));
@@ -428,6 +428,25 @@ async function seedMessage(text, label) {
 	mile(`ok: seeded ${label}`);
 }
 
+async function sessionArtifacts(id, recordDirs) {
+	const entries = await Promise.all(['sessions', ...recordDirs].map(async dir => {
+		try { return await readdir(join(env.DSH_HOME, dir), { recursive: true }); }
+		catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+	}));
+	return entries.flat().filter(entry => entry.split(/[\\/]/).some(part => part === id || part.startsWith(`${id}.`)));
+}
+
+async function waitForSessionCleanup(id, recordDirs) {
+	const deadline = Date.now() + 10000;
+	let entries;
+	do {
+		entries = await sessionArtifacts(id, recordDirs);
+		if (entries.length === 0) return;
+		await wait(100);
+	} while (Date.now() < deadline);
+	assert.deepEqual(entries, [], 'temporary session and recovery records removed after exit');
+}
+
 try {
 	// Navigate first: the load creates a fresh page context, helpers come after.
 	await send('Page.navigate', { url: launchUrl }, page);
@@ -501,6 +520,7 @@ async function verifyNativeDraft() {
 	await waitFor(shows, { active: true, draft: edited }, 'draft enters a second temporary chat');
 	const composerSession = () => __e2e.composer() && __e2e.composerEl.closest('[data-conversation-session]')?.getAttribute('data-conversation-session');
 	const beforeId = await evaluate(composerSession);
+	assert.match(beforeId, /^[a-f0-9-]{36}$/);
 	assert.ok(await evaluate(() => __e2e.clickSendButton()));
 	await waitFor(() => [...document.querySelectorAll('[data-conversation-session]')].some(root => {
 		return __e2e.visible(root) && root.innerText.includes('OK，已记下。');
@@ -511,9 +531,13 @@ async function verifyNativeDraft() {
 	assert.equal(await evaluate(composerSession), beforeId, 'same native conversation renders the assistant reply');
 	assert.ok(requests.some(r => r.body?.messages?.some(m => m.role === 'user' && JSON.stringify(m.content).includes(edited))));
 	assert.ok(await evaluate(() => __e2e.composerEl.innerText.trim() === ''), 'sent draft was consumed');
+	const recordDirs = ['.btw-native-records', '.btw-native-workspace-records'];
+	assert.ok((await sessionArtifacts(beforeId, recordDirs)).length > 0, 'native chat has storage to clean up');
+	await shot(SHOT_OK);
 	assert.ok(await evaluate(toggle, true));
 	await waitFor(shows, { active: false, draft: '' }, 'sent draft does not reappear in ordinary chat');
-	mile('RESULT: PASS — draft roundtrip, one explicit send, no resend after exit');
+	await waitForSessionCleanup(beforeId, recordDirs);
+	mile('RESULT: PASS — draft roundtrip, one explicit send, and session cleanup after exit');
 }
 
 async function verifyAttachedChat() {
@@ -719,7 +743,6 @@ async function verifyAttachedChat() {
 		const finalPanel = await evaluate(() => document.querySelector('[aria-label="btw 侧问小窗"]')?.innerText ?? '', undefined);
 		assert.match(finalPanel, new RegExp(NEEDLE), 'docked answer must echo the needle (proves the child consumed the snippet)');
 		assert.match(finalPanel, new RegExp(NEIGHBOR), 'docked answer must quote the adjacent neighbor text (proves the child consumed the tool result)');
-		console.log('\nRESULT: PASS — 按需引用当前对话 --supplement (btw_read_context 补读) browser E2E green');
 		console.log(`requests_total=${requests.length} child_turns=2 tool_reads=1 excerpts=${answer.count} anchor=${anchor}`);
 	} else if (RETRY) {
 		assert.equal(fresh.filter(r => r.raw.includes(FRAME_CHILD)).length, 2, 'one failed attempt and one successful retry');
@@ -737,7 +760,7 @@ async function verifyAttachedChat() {
 		assert.equal(await evaluate(marker => [...document.querySelectorAll('.dsh-btw-msg.agent > .dsh-btw-prose')]
 			.some(answer => answer.innerText.includes(marker)), RETRY_THOUGHT), false);
 		await shot('/tmp/btw-reasoning-retry.png');
-		console.log('RESULT: PASS — retry preview stays readable and separate from the answer');
+		mile('ok: retry preview stays readable and separate from the answer');
 	} else {
 		assert.equal(fresh.length, 1, 'one BTW question should cause exactly one model request');
 		const child = fresh.filter((r) => (r.raw || '').includes(FRAME_CHILD));
@@ -757,7 +780,18 @@ async function verifyAttachedChat() {
 
 		await shot(SHOT_OK);
 		assert.match(answer.text, new RegExp(NEEDLE), 'docked answer must echo the needle (proves the child consumed the snippet)');
-		console.log('\nRESULT: PASS — 按需引用当前对话 browser E2E green');
 		console.log(`requests_total=${requests.length} child_turns=1 excerpts=${answer.count}`);
 	}
+	const records = await readdir(join(env.DSH_HOME, '.btw-temp-records'));
+	const ids = records.filter(file => /^[a-f0-9-]{36}\.json$/.test(file)).map(file => file.slice(0, -5));
+	assert.equal(ids.length, 1, 'one active side question has one recovery record');
+	assert.ok(await evaluate(() => {
+		const button = document.querySelector('button[aria-label="关闭侧问面板"]');
+		if (!button || button.disabled) return false;
+		button.click();
+		return true;
+	}));
+	await waitFor(() => !document.querySelector('[aria-label="btw 侧问小窗"]'), undefined, 'side question panel closed');
+	await waitForSessionCleanup(ids[0], ['.btw-temp-records']);
+	mile('RESULT: PASS — side question answered, session files and recovery record removed after closing');
 }

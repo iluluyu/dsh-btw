@@ -4,18 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { clientLoader } from "./client-loader.js";
+import { installJsonlProbeFixture } from "./fixtures/jsonl-probe.mjs";
 
 // Never inspect or burn the developer's real temporary-session marker.
 const home = mkdtempSync(join(tmpdir(), "dsh-btw-test-"));
 const childPackages = ["dsh-persona", "dsh-tool-bash", "dsh-tool-fs", "dsh-tool-fs-search", "dsh-skill-filesystem", "dsh-tool-skill"];
-for (const name of [...childPackages, "dsh-session-persistence-jsonl", "dsh-agent-loop", "dsh-home-paths"]) {
+function packageFixture(name, source) {
 	const dir = join(home, "node_modules", "@deepseek-ai", name);
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(join(dir, "package.json"), JSON.stringify({ name: `@deepseek-ai/${name}`, version: "0.2.2-rc.1", type: "module", main: "index.js" }));
-	writeFileSync(join(dir, "index.js"), name === "dsh-home-paths"
-		? `import { join } from "node:path"; export const dshHomePath = (...s) => join(${JSON.stringify(home)}, ...s);`
-		: `export default { name: ${JSON.stringify(name)}, apply() {} };`);
+	writeFileSync(join(dir, "index.js"), source);
+	return dir;
 }
+for (const name of childPackages) packageFixture(name, `export default { name: ${JSON.stringify(name)}, apply() {} };`);
+packageFixture("dsh-home-paths", `import { join } from "node:path"; export const dshHomePath = (...s) => join(${JSON.stringify(home)}, ...s);`);
+installJsonlProbeFixture(packageFixture);
 writeFileSync(join(home, "package.json"), JSON.stringify({ name: "mock-dsh", version: "0.2.2-rc.1" }));
 const previousHome = process.env.DSH_HOME;
 process.env.DSH_HOME = home;
