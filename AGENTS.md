@@ -25,6 +25,7 @@
 | 模型主动补读 | `node scripts/smoke-on-demand-browser.mjs --supplement` | 首次请求不包含候选邻文；工具只读当前来源固定切点的相邻消息；实际补读标为「补读」，可展开核对 |
 | 流式思考滚动 | `node scripts/smoke-on-demand-browser.mjs --scroll` | 顺畅跟随最新；主动向上滚动后位置稳定；回到末尾恢复跟随 |
 | 重试思考 | `node scripts/smoke-on-demand-browser.mjs --retry` | 用流内 503 触发模型重试；等待新内容时同一个已展开的思考区保留原文，最终回答后初次思考仍可展开，且不混入正式思考或回答 |
+| 退出时迟到的会话激活 | `node scripts/smoke-on-demand-browser.mjs --native-late-resume` | 临时会话实际收发；处置后、删除前的宿主激活被拒绝；收到 `burned: true`，日志与两类记录清理，普通会话可继续收发 |
 | 临时聊天草稿 | `node scripts/smoke-on-demand-browser.mjs --native-draft` | 草稿进临时聊天、修改后退出仍在；切换不触发模型；显式发送并收到回复后退出，已发送文字不回填 |
 
 记录实际命令、结果和关键截图到 [log.md](docs/verification/log.md)。[补读参考截图](docs/verification/on-demand/supplement.png) 和 [思考重试参考截图](docs/verification/on-demand/retry.png) 仅作对照，旧截图不替代本次实测。提供 WSL 预览时，确认现有 loopback 实例加载当前 checkout，核对新链接返回 HTTP 200；只重启已识别的预览服务。

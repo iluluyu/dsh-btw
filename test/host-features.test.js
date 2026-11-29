@@ -52,17 +52,24 @@ function host(config = {}, overrides = {}) {
 		connection: { rpc: { handle(_path, fn) { call = fn; return () => {}; } } },
 		...overrides,
 	};
-	const injectedCleanup = [], injections = [];
+	const injectedCleanup = [], injections = [], listeners = new Map();
 	const mount = (names, callback) => {
 		if (names.every(n => services[n] !== undefined)) callback({ ...services, effect(fn) { injectedCleanup.push(fn()); } });
 	};
-	apply({ ...services, logger: { warn: text => warnings.push(text) }, get: name => services[name], extend(p) { return { ...this, ...p }; }, effect(fn) { cleanup = fn(); },
+	apply({ ...services, on(name, listener) { listeners.set(name, listener); return () => listeners.delete(name); }, logger: { warn: text => warnings.push(text) }, get: name => services[name], extend(p) { return { ...this, ...p }; }, effect(fn) {
+			const registered = fn();
+			if (typeof registered === "function") cleanup = registered;
+			else {
+				const disposers = [...registered].reverse();
+				cleanup = async () => { for (const dispose of disposers) await dispose(); };
+			}
+		},
 		inject(names, callback) {
 			injections.push({ names, callback });
 			mount(names, callback);
 		},
 	}, config);
-	return { call: (...args) => call(...args), request: () => request, creations: () => creations, cleanup: async (concurrent = false) => {
+	return { emit: (name, value) => listeners.get(name)?.(value), call: (...args) => call(...args), request: () => request, creations: () => creations, cleanup: async (concurrent = false) => {
 		if (concurrent) await Promise.all([...injectedCleanup.map(fn => fn?.()), cleanup()]);
 		else { await cleanup(); for (const fn of injectedCleanup) await fn?.(); }
 	}, services, warnings, async rebind(patch) {
@@ -210,6 +217,16 @@ async function fixtureNative(options = {}) {
 	let currentDomain = domain;
 	const storageDomain = { config: { backend: "json", routes: { session_projcache: BACKEND } }, get: name => name === "session_projcache" ? currentDomain : undefined };
 	const persistence = new JsonlSessionPersistence();
+	const writers = new Set();
+	persistence.open = async (id, access) => {
+		assert.equal(access, "write");
+		if (writers.has(id)) throw Error("synthetic writer busy");
+		const snapshot = persistence.items.get(id);
+		if (!snapshot) throw Object.assign(new Error("synthetic missing log"), { name: "SessionPersistenceNotFoundError", sessionId: id });
+		writers.add(id);
+		return { id, access, header: snapshot.header,
+			async close() { assert.ok(writers.delete(id)); } };
+	};
 	const sessions = { get: id => live.get(id)?.session };
 	const registryCalls = [];
 	const workspaceRegistry = {
@@ -285,7 +302,8 @@ async function fixtureNative(options = {}) {
 	};
 	if (options.unrouted) currentDomain = undefined;
 	const h = host({ tempModelMode: "custom", tempProvider: "ignored", tempModel: "ignored" }, services);
-	return { h, markers, gate, unit, calls, records, mounts, selections, createOptions, order, workspaceRegistry, registryCalls, id: () => id,
+	return { h, markers, gate, unit, calls, records, mounts, selections, createOptions, order, workspaceRegistry, registryCalls, writers,
+		announce: id => h.emit("session/created", { id }), id: () => id,
 		unroute: () => { currentDomain = { table: domain.table }; },
 		async reopenCache() {
 			await unit.close();
@@ -424,6 +442,45 @@ test("native close waits for disposal then idle, failed close retains records an
 	await f.finish();
 });
 
+test("closing vetoes a late same-id publication and preserves evidence until an in-flight writer releases", async () => {
+	const f = await fixtureNative(), response = await f.h.call("nativeOpen", {});
+	assert.equal(response.ok, true, JSON.stringify(response));
+	const id = response.value.sessionId, foreign = randomUUID();
+	const log = join(nativeDir(id), "session.v4.jsonl.zstd");
+	const record = join(root, ".btw-native-records", `${id}.json`);
+	const workspaceRecord = join(root, ".btw-native-workspace-records", `${id}.json`);
+	f.writers.add(id); // resume has acquired a writer but has not entered the registry
+	const blocked = await f.h.call("nativeClose", { sessionId: id });
+	assert.equal(blocked.ok, false); assert.match(blocked.error.message, /writer busy/);
+	for (const file of [log, record, workspaceRecord]) assert.ok(existsSync(file));
+	assert.throws(() => f.announce(id), /不能重新激活/);
+	assert.doesNotThrow(() => f.announce(foreign));
+	f.writers.delete(id); // publication rollback finished closing that writer
+	assert.deepEqual(await f.h.call("nativeClose", { sessionId: id }), { ok: true, value: { burned: true } });
+	for (const file of [log, record, workspaceRecord]) assert.ok(!existsSync(file));
+	assert.throws(() => f.announce(id), /不能重新激活/, "a completed close must not allow a queued recreation");
+	assert.equal(f.writers.size, 0);
+	assert.equal(await f.markers.has(id), true);
+	await f.finish();
+});
+
+test("an unmaterialized native log can close, but a foreign handle cannot authorize deletion", async () => {
+	const f = await fixtureNative(), response = await f.h.call("nativeOpen", {});
+	assert.equal(response.ok, true, JSON.stringify(response));
+	const { sessionId: id } = response.value, storage = f.h.services.sessionPersistence;
+	const log = join(nativeDir(id), "session.v4.jsonl.zstd"), open = storage.open;
+	let released = false;
+	storage.open = async () => ({ id: randomUUID(), header: {}, access: "write", close: async () => { released = true; } });
+	const refused = await f.h.call("nativeClose", { sessionId: id });
+	assert.equal(refused.ok, false); assert.match(refused.error.message, /句柄.*不匹配/);
+	assert.ok(released && existsSync(log) && existsSync(join(root, ".btw-native-records", `${id}.json`)));
+	storage.open = open;
+	storage.items.delete(id); await fs.unlink(log); // the empty Session never materialized
+	assert.deepEqual(await f.h.call("nativeClose", { sessionId: id }), { ok: true, value: { burned: true } });
+	assert.ok(!existsSync(nativeDir(id)) && !existsSync(nativeWorkspace(id)));
+	await f.finish();
+});
+
 test("native cleanup resolves current services after workspace and Session store reloads", async () => {
 	const f = await fixtureNative();
 	const first = await f.h.call("nativeOpen", {});
@@ -506,7 +563,7 @@ test("real Cordis unload keeps native cleanup inside the optional-provider lifet
 		apply(ctx) {
 			// Use the embedding entry point, with actual Cordis dependency scopes.
 			apply({ ...services, get: name => ctx.get(name), inject: (names, fn) => ctx.inject(names, fn),
-				effect: fn => ctx.effect(fn), extend(fields) { return { ...this, ...fields }; },
+				on: (name, fn) => ctx.on(name, fn), effect: fn => ctx.effect(fn), extend(fields) { return { ...this, ...fields }; },
 				logger: { warn: warning => warnings.push(warning) },
 			});
 		},

@@ -341,7 +341,7 @@ test("client defers required capabilities including overlay and global entry, an
 	globalButton.props.onClick();
 	assert.deepEqual(fixture.selectedPanels, [], "missing public navigation never opens a fake page");
 	assert.equal(fixture.components.get("shell.overlay")(), null, "capability discovery stays silent in the native UI");
-	assert.equal(globalEntry({}).props["aria-pressed"], true, "temporary mode can wait for the public host services");
+	assert.equal(globalEntry({}).props["aria-pressed"], "mixed", "waiting for public host services is not an active temporary chat");
 	globalEntry({}).props.onClick();
 	assert.equal(fixture.calls.length, 0, "unavailable safety capability does not create a session");
 	assert.equal(fixture.components.get("plugins.row.config")({ view: "summary" }), "侧问与临时聊天设置");

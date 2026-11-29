@@ -1,5 +1,37 @@
 # 本地验证记录
 
+## 退出清理：迟到的宿主激活
+
+- 保留原 10 秒清理断言。在隔离的 DSH `0.2.2-rc.5` 上，旧代码完成临时消息收发后退出，在原 Agent 已 dispose/idle、JSONL 尚未删除时，用宿主 `sessionController.resolveAgent(id)` 模拟迟到的 Web 激活。该调用成功恢复同一 ID，四次 `nativeClose` 都因会话仍存活拒绝删除，JSONL 与恢复记录留在原处。这个时序可重复触发相同超时；历史那一次未记录服务端错误，无法追认唯一原因。
+- `node scripts/smoke-on-demand-browser.mjs --native-late-resume`：修复后同一门闩下，`session/created` 明确拒绝复活，关闭返回 `burned: true`。核对会话文件、两类恢复记录消失，普通会话可以继续收发。[上：临时回复；下：退出后的普通回复](native-workspaces/late-resume.png)。`--native-race` 也记录受控 ID 的关闭请求、错误和回执；只有收到成功回执且磁盘证据清理才通过。
+- WSL 的 `0.2.2-rc.5`、`0.2.3-alpha.2` 均通过 `--native-late-resume`、`--native-race`、`--native-draft` 和 `node scripts/smoke-isolated.mjs`；rc.5 另外 6 次隔离冷启动、12 次快速关闭通过。`npm run check` 与 342 项单测通过，包括写权忙时不删除、错误句柄不放行、普通 ID 不受影响及未物化日志可回收。
+
+## 开启期间防误发、来源绑定和字面草稿
+
+- 隔离 WSL Web `0.2.3-alpha.2` 与 `0.2.2-rc.5` 均通过 `node scripts/smoke-on-demand-browser.mjs --native-race`：在宿主回执前分别点击原生发送按钮、按回车，再编辑草稿。等待期间保持可编辑；就绪后没有自动发送，模型请求为零，普通会话 JSONL 中未出现合成提示文本。[等待状态与草稿](native-workspaces/pending-send.png)
+- 两版均通过 `--native-draft`：连续往返 12 轮，第 5 轮重选等待宿主 `mainView` 提交；再将 `/btw` 开头的草稿跨区，逐字核对、显式发送并收到同会话完整回复，最后检查临时记录清理。画面比较验证最终虚线与模式标签，在菜单部分遮挡时继续检查可见区域。人工注入最终帧、菜单外区域的像素异常都被比较器检出。
+- `npm run check` 和 340 项单测通过。新增失败后 A→B→A、同区来源切换与乱序回执、主视图投影不清晰时的过期回收、错误与取消阶段的发送手势覆盖。Windows `desktop` 安装包的两个入口及 `cordis.yml` 均已与工作树核对；桌面交互留待手测。
+- 额外重复 `rc.5 --native-race` 时，一次运行退出后 10 秒仍有一条原生会话及恢复记录；该次发送拦截与草稿断言通过，清理断言失败。后续四次独立跟踪、同实例连续 30 次受控开启/退出及最终原脚本复验均通过；当时缺少关闭回执。后续已复现并修复一条产生相同超时的竞态，见本页「退出清理：迟到的宿主激活」。
+
+## 连续换区与同工作区重选
+
+- 修复前，隔离 Web `0.2.2-rc.5` 纯 A↔B 12 轮可以完成；在第 5 轮后通过工作区菜单重选 A，则复现自动退出：草稿仍在，输入框变回普通会话。单测还复现了切换途中主视图短暂为空时过早重新创建旧工作区会话的问题。
+- 修复后，从 `btw/` 运行 `node scripts/smoke-on-demand-browser.mjs --native-draft`，在 `0.2.2-rc.5` 和 `0.2.3-alpha.2` 各完成 12 轮往返（每版 24 次跨区，另加第 5 轮同区重选）。逐次检查当前会话的临时标识和最新草稿；用户明确发送前模型调用为零，发送后在同一会话收到完整回复，退出后检查本次各临时会话文件和恢复记录清理。首轮往返的合成器画面抽样两版均通过。[第 5 轮重选与第 12 轮截图](native-workspaces/repeated-switch.png)
+- `npm run check`、336 项单测通过。回归覆盖连续空主视图、无视觉过渡 API 时重选、旧导航被取消后重选，以及随后明确「新建会话」仍能退出。Windows `desktop` 已安装本轮本地包，入口文件与 checkout 逐字节核对一致；Windows 桌面交互留待手测。
+
+## WSL：临时聊天切换工作区的瞬间画面
+
+- `node scripts/smoke-on-demand-browser.mjs --native-draft` 从 Chromium 合成器采样实际画面。用修复草稿后的旧版在 DSH `0.2.2-rc.5` 复现：A→B、B→A 各有 3 帧丢失虚线边框或模式按钮。[中间帧对比：上为修复前，下为修复后](native-workspaces/steady-switch.png)。
+- 最终实现通过鼠标选择工作区，`0.2.3-alpha.2` 一次往返、`0.2.2-rc.5` 两次往返；共取得 55 帧，输入框和模式按钮像素比较未见异常。各次均完成草稿修改、一次显式发送、同会话收到完整回复、退出后检查清理。
+- `npm run check` 和 334 项单测通过。最终本地包已装入 Windows `desktop` profile，客户端、服务端入口与 `cordis.yml` 文件逐字节核对一致；Windows 桌面观感留待手测。
+
+## WSL 双工作区草稿切换
+
+- 在 `btw/` 运行 `node scripts/smoke-on-demand-browser.mjs --native-draft`：隔离 DSH `0.2.3-alpha.2`、Chromium 和环回 SSE 存根。临时目录注册 `qa-project`（A）和 `qa-project-b`（B），通过 hero 工作区菜单 A→B 保留草稿，B 编辑后 B→A 保留修改；切换及退出前模型请求为零。
+- 重新打开临时聊天后显式发送，确认同一会话显示完整存根回复及 `Completed`；关闭后已发送草稿未回填，检查本次切换和发送会话的 session 文件及两类恢复记录已清理。过程截图已裁剪合成并去除元数据：[双工作区往返](native-workspaces/roundtrip.png)。
+- 相同脚本测试修复前的 `0.1.2` 时，在首次 A→B 等待新临时会话显示草稿的断言失败。修复后，以新会话 ID、工作区名称和草稿同时匹配为准，不在 B 增加固定等待；`0.2.3-alpha.2` 和 `0.2.2-rc.5` 的 WSL Web 均通过往返、收发和清理。调试时曾看到一次临时状态消失；按上述条件复测时未重现。
+- `npm run check` 和 `npm test`（333 项）通过。Windows `desktop` profile 已安装未发布的本地修复包，前后端入口与 `cordis.yml` 的 SHA-256 均与工作树一致；桌面交互留待手测。
+
 ## BTW 在 DSH 0.2.3-alpha.2 上的存储兼容
 
 - 用模拟升级验证能力检查：更换 JSONL 包版本后，相同布局下仍可开启临时会话并恢复有完整归属记录的旧会话；变更布局时，在创建实际会话前拒绝，并保留待恢复文件。

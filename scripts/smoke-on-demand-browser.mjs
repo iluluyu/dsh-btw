@@ -4,8 +4,10 @@
 // stub answers every model call, an isolated HOME hosts dsh web, and a system
 // Chromium is driven over raw CDP using a clean temporary browser profile.
 //
-// Run: node scripts/smoke-on-demand-browser.mjs [--keep] [--supplement | --scroll | --retry | --native-draft]
+// Run: node scripts/smoke-on-demand-browser.mjs [--keep] [--supplement | --scroll | --retry | --native-draft | --native-race | --native-late-resume]
 // Env: CHROME_BIN (default /usr/sbin/chromium), DSH_BIN (default dsh).
+// --native-draft compares Chromium's painted frames with python3 + Pillow.
+// Round 5 also reselects the current workspace before continuing to round 12.
 //
 // --supplement exercises the btw_read_context 补读 round trip: the stub's
 // first child turn answers with a btw_read_context tool call whose anchor is a
@@ -17,7 +19,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -29,7 +31,10 @@ const KEEP = process.argv.includes('--keep');
 const SUPPLEMENT = process.argv.includes('--supplement');
 const RETRY = process.argv.includes('--retry');
 const SCROLL = process.argv.includes('--scroll');
-const NATIVE_DRAFT = process.argv.includes('--native-draft');
+const NATIVE_RACE = process.argv.includes('--native-race');
+const LATE_RESUME = process.argv.includes('--native-late-resume');
+const NATIVE_DRAFT = process.argv.includes('--native-draft') || NATIVE_RACE || LATE_RESUME;
+assert.ok(!(NATIVE_RACE && LATE_RESUME));
 assert.ok([SUPPLEMENT, RETRY, SCROLL, NATIVE_DRAFT].filter(Boolean).length <= 1);
 const RETRY_THOUGHT = 'RETRY-FIRST-THOUGHT';
 let retryStarted = false;
@@ -68,7 +73,7 @@ const mile = (line) => {
 writeFileSync(MILESTONES, `# btw on-demand browser E2E ${SUPPLEMENT ? '--supplement ' : ''}${new Date().toISOString()}\n`);
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let root, dshChild, chromeChild, dshOutput = '', interrupted = false, failed = false;
+let root, dshChild, chromeChild, dshOutput = '', interrupted = false, failed = false, lateResumeId;
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { interrupted = true; failed = true; mile(`interrupted by ${signal}`); });
 
 function signalChild(signal) {
@@ -86,7 +91,9 @@ async function teardown() {
 // ── loopback OpenAI-compatible SSE stub ─────────────────────────────────────
 const requests = []; // { t, path, auth, body, raw }
 let supplementToolCalls = 0; // --supplement: at most one tool-call turn per run
+const openGates = [];
 const stub = createServer((req, res) => {
+	if (req.url === '/native-open-gate') { openGates.push(res); return; }
 	const chunks = [];
 	req.on('data', (chunk) => chunks.push(chunk));
 	req.on('end', () => {
@@ -209,6 +216,7 @@ const env = {
 };
 await mkdir(env.TMPDIR, { recursive: true });
 await mkdir(join(root, 'qa-project'));
+if (NATIVE_DRAFT) await mkdir(join(root, 'qa-project-b'));
 // Defense in depth: ordinary Node TCP clients in the child stay on loopback.
 const guard = join(root, 'offline.cjs');
 await writeFile(guard, [
@@ -230,12 +238,71 @@ const version = await promisify(execFile)(DSH_BIN, ['--version'], { cwd: root, e
 assert.ok(version.stdout.trim(), 'dsh version is missing');
 mile(`ok: dsh ${version.stdout.trim()}`);
 
-const plugin = fileURLToPath(new URL('../lib/index.js', import.meta.url));
+// Instrument only a disposable plugin copy. Expose public host services for
+// observing navigation commit, and gate nativeOpen when exercising the race.
+let plugin = fileURLToPath(new URL('../lib/index.js', import.meta.url));
+if (NATIVE_DRAFT) {
+	const pluginDir = join(root, 'btw');
+	await cp(dirname(plugin), join(pluginDir, 'lib'), { recursive: true });
+	for (const file of ['package.json', 'cordis.yml']) await cp(fileURLToPath(new URL(`../${file}`, import.meta.url)), join(pluginDir, file));
+	await symlink(fileURLToPath(new URL('../node_modules', import.meta.url)), join(pluginDir, 'node_modules'), 'dir');
+	const clientPath = join(pluginDir, 'lib/client.js');
+	const clientSource = await readFile(clientPath, 'utf8');
+	const hook = 'const services = nativeServices = { workspace: scope.uiWorkspace, sessions: scope.sessions, layout: scope.layout };';
+	assert.ok(clientSource.includes(hook), 'host service instrumentation point missing');
+	const workspaceHook = 'const service = nativeWorkspaces = scope.workspaces;';
+	assert.ok(clientSource.includes(workspaceHook), 'workspace projection instrumentation point missing');
+	await writeFile(clientPath, clientSource.replace(hook, `${hook} window.__btwE2eServices = services;`).replace(workspaceHook, `${workspaceHook} window.__btwE2eWorkspaces = service;`));
+	plugin = join(pluginDir, 'lib/index.js');
+}
+if (LATE_RESUME) {
+	let source = await readFile(plugin, 'utf8');
+	const injection = '\tlet nativeStorageReady;';
+	const idle = '\t\t\tawait entry.handle.agent.whenIdle();\n\t\t\tif (agents.get?.(id)';
+	for (const hook of [injection, idle]) assert.ok(source.includes(hook), 'late-resume instrumentation point missing');
+	source = source.replace(injection, `${injection}\n\tlet e2eResolveAgent, e2eAttempted = false;\n\tctx.inject(['sessionController'], scope => { e2eResolveAgent = id => scope.sessionController.resolveAgent(id); });`);
+	source = source.replace(idle, `\t\t\tawait entry.handle.agent.whenIdle();
+			if (!e2eAttempted) {
+				e2eAttempted = true;
+				console.log('BTW_E2E_LATE', JSON.stringify({ id, stage: 'after-idle-before-delete' }));
+				if (!e2eResolveAgent) throw new Error('sessionController unavailable');
+				try {
+					const result = await e2eResolveAgent(id);
+					console.log('BTW_E2E_LATE', JSON.stringify({ id, stage: 'lookup', agent: !!result.agent, reason: result.error?.message }));
+				} catch (error) { console.log('BTW_E2E_LATE', JSON.stringify({ id, stage: 'lookup', agent: false, reason: error.message })); }
+			}
+			if (agents.get?.(id)`);
+	await writeFile(plugin, source);
+}
+if (NATIVE_RACE || LATE_RESUME) {
+	const source = await readFile(plugin, 'utf8');
+	const close = 'case "nativeClose": return await handleNativeClose(payload);';
+	assert.ok(source.includes(close), 'close receipt instrumentation point missing');
+	await writeFile(plugin, source.replace(close, `case "nativeClose": {
+						const id = payload?.sessionId;
+						console.log('BTW_E2E_LATE', JSON.stringify({ id, stage: 'close-request' }));
+						try { const result = await handleNativeClose(payload); console.log('BTW_E2E_LATE', JSON.stringify({ id, stage: 'close-receipt', burned: result?.ok === true && result?.value?.burned === true })); return result; }
+						catch (error) { console.log('BTW_E2E_LATE', JSON.stringify({ id, stage: 'close-error', reason: error.message })); throw error; }
+					}`));
+}
+if (NATIVE_RACE) {
+	const source = await readFile(plugin, 'utf8');
+	const hook = 'async function handleNativeOpen(payload) {';
+	assert.ok(source.includes(hook), 'nativeOpen instrumentation point missing');
+	await writeFile(plugin, source.replace(hook, `${hook}\n await fetch('http://127.0.0.1:${stubPort}/native-open-gate');`));
+}
 const patchPath = join(root, 'patch.yml');
 let rel = relative(dirname(patchPath), plugin).replaceAll('\\', '/');
 if (!rel.startsWith('.')) rel = './' + rel;
+const workspaceProbe = join(root, 'workspace-probe.mjs');
+if (NATIVE_DRAFT) await writeFile(workspaceProbe, `export const inject = ['workspaceRegistry'];
+export async function apply(ctx) {
+  await ctx.workspaceRegistry.create(${JSON.stringify(join(root, 'qa-project'))}, 'qa-project');
+  await ctx.workspaceRegistry.create(${JSON.stringify(join(root, 'qa-project-b'))}, 'qa-project-b');
+}
+`);
 await writeFile(patchPath, `- insert:
-    - id: llm-pi-ai
+    ${NATIVE_DRAFT ? `- id: e2e-workspaces\n      name: ${JSON.stringify('./workspace-probe.mjs')}\n    ` : ''}- id: llm-pi-ai
       name: "@deepseek-ai/dsh-llm-pi-ai"
       config:
         providers:
@@ -301,9 +368,14 @@ chromeChild = spawn(CHROME_BIN, [
 const ws = new WebSocket(chromeWsUrl);
 await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
 let nextId = 0;
+let screencastFrame = null;
 const pending = new Map();
 ws.addEventListener('message', (event) => {
 	const message = JSON.parse(event.data);
+	if (message.method === 'Page.screencastFrame' && message.sessionId === page) {
+		screencastFrame?.(message.params);
+		void send('Page.screencastFrameAck', { sessionId: message.params.sessionId }, page);
+	}
 	if (message.id && pending.has(message.id)) {
 		const { resolve, reject } = pending.get(message.id);
 		pending.delete(message.id);
@@ -436,15 +508,24 @@ async function sessionArtifacts(id, recordDirs) {
 	return entries.flat().filter(entry => entry.split(/[\\/]/).some(part => part === id || part.startsWith(`${id}.`)));
 }
 
+function nativeCloseEvents(id) {
+	const tag = 'BTW_E2E_LATE ';
+	return dshOutput.split('\n').flatMap(line => {
+		const index = line.indexOf(tag);
+		if (index < 0) return [];
+		try { const e = JSON.parse(line.slice(index + tag.length)); return e.id === id ? [e] : []; }
+		catch { return []; } // the latest stdout chunk may end midway through a line
+	});
+}
 async function waitForSessionCleanup(id, recordDirs) {
 	const deadline = Date.now() + 10000;
 	let entries;
 	do {
 		entries = await sessionArtifacts(id, recordDirs);
-		if (entries.length === 0) return;
+		if (!entries.length && (!(NATIVE_RACE || LATE_RESUME) || nativeCloseEvents(id).some(e => e.stage === 'close-receipt' && e.burned))) return;
 		await wait(100);
 	} while (Date.now() < deadline);
-	assert.deepEqual(entries, [], 'temporary session and recovery records removed after exit');
+	assert.fail(`cleanup deadline for ${id}: remaining=${JSON.stringify(entries)} close=${JSON.stringify(nativeCloseEvents(id))}`);
 }
 
 try {
@@ -452,7 +533,16 @@ try {
 	await send('Page.navigate', { url: launchUrl }, page);
 	await wait(1500);
 	await evaluate((code) => { window.__E2E_HELPERS__ = code; eval(code); return true; }, PAGE_HELPERS);
-	await waitFor(() => !__e2e.dismissChooser() && __e2e.composer(), undefined, 'host composer after workspace selection', 16000);
+	if (NATIVE_DRAFT) {
+		await waitFor(() => {
+			const continueButton = [...document.querySelectorAll('button')].find(button => __e2e.visible(button) && /^(Continue|继续)$/.test(button.textContent.trim()));
+			if (continueButton) { continueButton.click(); return false; }
+			return __e2e.composer() && ['qa-project', 'qa-project-b'].every(name =>
+				[...document.querySelectorAll('button')].some(button => button.getAttribute('aria-label') === `Workspace actions for ${name}` || button.getAttribute('aria-label') === `${name}的工作区操作`));
+		}, undefined, 'both registered workspaces and hero composer', 30000);
+		await wait(1500);
+		await evaluate(() => { const button = [...document.querySelectorAll('button')].find(b => __e2e.visible(b) && /^(Continue|继续)$/.test(b.textContent.trim())); if (button) button.click(); });
+	} else await waitFor(() => !__e2e.dismissChooser() && __e2e.composer(), undefined, 'host composer after workspace selection', 16000);
 	mile('ok: web app loaded, host composer ready');
 
 	if (NATIVE_DRAFT) await verifyNativeDraft();
@@ -468,6 +558,7 @@ try {
 		})));
 	} catch { /* browser may be gone */ }
 	console.error(`FAIL: ${(error && error.stack) || error}`);
+	if (lateResumeId) console.error(`late-resume diagnostics for ${lateResumeId}:\n${dshOutput.split('\n').filter(line => line.includes('BTW_E2E_LATE') && line.includes(lateResumeId)).join('\n') || 'no matching close request or stage observed'}`);
 	console.error(`--- dsh output tail (token redacted) ---\n${dshOutput.slice(-4000).replace(/([?&]token=)[^&\s]+/g, '$1<redacted>')}`);
 	console.error(`--- stub requests (${requests.length}) ---`);
 	for (const [i, r] of requests.entries()) {
@@ -484,41 +575,278 @@ if (failed || interrupted) process.exitCode = 1;
 
 async function verifyNativeDraft() {
 	const draft = 'BTW-DRAFT-SYNTHETIC-1';
-	const edited = draft + ' EDITED-IN-TEMP';
+	let edited = draft;
 	const toggle = active => {
 		const selector = active ? '[data-btw-native-utility], [data-btw-native-status]' : '.dsh-btw-global-entry[aria-pressed="false"]';
 		const button = [...document.querySelectorAll(selector)].find(__e2e.visible);
 		if (button) button.click();
 		return !!button;
 	};
-	const shows = ({ active, draft }) => {
+	const shows = ({ active, draft, previousId, workspace }) => {
 		if (!__e2e.composer() || !__e2e.composerEl.isContentEditable) return false;
 		const id = __e2e.composerEl.closest('[data-conversation-session]')?.getAttribute('data-conversation-session');
-		if (!id) return false;
+		if (!id || id === previousId) return false;
+		if (workspace && ![...document.querySelectorAll('button[aria-label="Choose workspace"], button[aria-label="选择工作区"]')]
+			.some(button => __e2e.visible(button) && button.textContent.trim() === workspace)) return false;
 		// The header reports a temporary intent before nativeOpen commits.
 		// Require the session-specific decoration on the current composer.
 		const native = [...document.querySelectorAll('style[data-plugin="dsh-btw"]')].some(s =>
 			s.textContent.includes('[data-conversation-session=' + JSON.stringify(id) + ']'));
 		return native === active && (__e2e.composerEl.value ?? __e2e.composerEl.innerText).trim() === draft;
 	};
+	// Screencast frames are compositor output, including ViewTransition snapshots
+	// and ::after. Keep the evidence outside the isolated HOME after teardown.
+	const evidence = await mkdtemp(join(tmpdir(), 'btw-workspace-paint-'));
+	const traces = [];
+	let frames = [];
+	const capture = async path => {
+		const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true }, page);
+		writeFileSync(path, Buffer.from(data, 'base64'));
+	};
+	const paintRegions = () => {
+		__e2e.composer();
+		const card = __e2e.composerEl.closest('[data-composer-card]');
+		const mode = [...document.querySelectorAll('button')].find(b => __e2e.visible(b) && /^(Standard mode|标准模式)$/.test(b.textContent.trim()));
+		if (!card || !mode) return null;
+		const outline = getComputedStyle(card, '::after');
+		if (outline.borderTopStyle !== 'dashed' || parseFloat(outline.borderTopWidth) < 1) return null;
+		const box = el => { const r = el.getBoundingClientRect(); return [Math.floor(r.left), Math.floor(r.top), Math.ceil(r.right), Math.ceil(r.bottom)]; };
+		return { card: box(card), mode: box(mode) };
+	};
+	const prepareTrace = async label => {
+		await evaluate(() => { document.activeElement?.blur(); });
+		await wait(150);
+		const rect = await evaluate(paintRegions);
+		assert.ok(rect, 'composer card required for painted-frame comparison');
+		await capture(join(evidence, `${label}-before.png`));
+		return rect;
+	};
+	const startTrace = async label => {
+		frames = [];
+		screencastFrame = params => {
+			const index = frames.length;
+			const path = join(evidence, `${label}-frame-${index}.png`);
+			writeFileSync(path, Buffer.from(params.data, 'base64'));
+			frames.push({ path, timestamp: params.metadata.timestamp });
+		};
+		await send('Page.startScreencast', { format: 'png', everyNthFrame: 1 }, page);
+	};
+	const finishTrace = async (label, rect, menuProbe, clicked) => {
+		await wait(400);
+		await send('Page.stopScreencast', {}, page);
+		screencastFrame = null;
+		await capture(join(evidence, `${label}-after.png`));
+		const eligible = frames.filter(f => f.timestamp >= clicked / 1000);
+		assert.ok(eligible.length, `${label}: no compositor frames after selection`);
+		const afterRect = await evaluate(paintRegions);
+		assert.ok(afterRect, `${label}: after composer and mode must exist`);
+		const input = { label, rect, afterRect, menuProbe, before: join(evidence, `${label}-before.png`), after: join(evidence, `${label}-after.png`), menu: join(evidence, `${label}-menu.png`), frames: eligible };
+		const inputPath = join(evidence, 'input.json');
+		await writeFile(inputPath, JSON.stringify(input));
+		const { stdout } = await promisify(execFile)('python3', [fileURLToPath(new URL('./compare-workspace-frames.py', import.meta.url)), inputPath]);
+		const trace = JSON.parse(stdout);
+		Object.assign(trace, { clicked, before: input.before, after: input.after, menu: input.menu });
+		assert.ok(trace.frames > trace.menuFrames, `${label}: no unobscured compositor frames after selection`);
+		traces.push(trace);
+		await writeFile(join(evidence, 'summary.json'), JSON.stringify(traces, null, 2));
+		mile(`paint ${label}: ${eligible.length} frames, ${trace.anomalies.length} anomalies; ${evidence}`);
+	};
+	const chooseWorkspace = async (title, traceLabel) => {
+		const rect = traceLabel ? await prepareTrace(traceLabel) : null;
+		assert.ok(await waitFor(() => {
+			const button = [...document.querySelectorAll('button[aria-label="Choose workspace"], button[aria-label="选择工作区"]')].find(__e2e.visible);
+			if (!button) return false;
+			button.click();
+			return true;
+		}, undefined, 'hero workspace menu', 10000));
+		const menuProbe = await waitFor(name => {
+			const item = [...document.querySelectorAll('[role="menuitem"], [role="option"]')]
+				.find(el => __e2e.visible(el) && el.textContent.trim() === name);
+			if (!item) return null;
+			const r = item.getBoundingClientRect();
+			return [Math.max(0, Math.floor(r.left)), Math.max(0, Math.floor(r.top)), Math.min(innerWidth, Math.ceil(r.right)), Math.min(innerHeight, Math.ceil(r.bottom))];
+		}, title, `visible workspace menu item ${title}`, 10000);
+		if (traceLabel) {
+			await capture(join(evidence, `${traceLabel}-menu.png`));
+			await startTrace(traceLabel);
+		}
+		const clicked = Date.now();
+		const mouse = { x: (menuProbe[0] + menuProbe[2]) / 2, y: (menuProbe[1] + menuProbe[3]) / 2, button: 'left', clickCount: 1 };
+		for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...mouse }, page);
+		await waitFor(name => [...document.querySelectorAll('button[aria-label="Choose workspace"], button[aria-label="选择工作区"]')]
+			.some(button => __e2e.visible(button) && button.textContent.trim() === name), title, `hero shows workspace ${title}`);
+		return { rect, menuProbe, clicked };
+	};
+	await chooseWorkspace('qa-project');
+	await waitFor(shows, { active: false, draft: '', workspace: 'qa-project' }, 'composer after initial workspace selection');
+	// The picker title can update before the main view commits. Require the
+	// visible composer's sole mainView reference and its actual workspace/cwd.
+	await waitFor(expected => {
+		if (!__e2e.composer()) return false;
+		const id = __e2e.composerEl.closest('[data-conversation-session]')?.getAttribute('data-conversation-session');
+		const services = window.__btwE2eServices;
+		const rows = services?.sessions.list.getSnapshot()?.byId;
+		const items = window.__btwE2eWorkspaces?.list.getSnapshot()?.items;
+		if (!id || !rows || !items) return false;
+		const main = Object.keys(rows).filter(key => rows[key]?.retainedBy?.mainView > 0);
+		const workspace = items.find(item => item.path === expected);
+		return main.length === 1 && main[0] === id && services.sessions.retainInfo(id).getSnapshot()?.retainedBy?.mainView === 1
+			&& rows[id]?.cwd === expected && workspace?.sessionIds.includes(id);
+	}, join(root, 'qa-project'), 'committed ordinary qa-project session and main reference', 10000);
 	await evaluate(() => __e2e.composerEl.focus());
 	await send('Input.insertText', { text: draft }, page);
 	await waitFor(shows, { active: false, draft }, 'ordinary draft');
+	if (NATIVE_RACE) {
+		let raceDraft = draft;
+		const raceIds = [], ordinaryIds = new Set();
+		for (const method of ['mouse', 'enter']) {
+			assert.ok(await evaluate(toggle, false));
+			const deadline = Date.now() + 10000;
+			while (!openGates.length && Date.now() < deadline) await wait(25);
+			assert.ok(openGates.length, 'nativeOpen must be held at the controlled gate');
+			ordinaryIds.add(await evaluate(() => __e2e.composerEl.closest('[data-conversation-session]').getAttribute('data-conversation-session')));
+			assert.ok(await evaluate(() => [...document.querySelectorAll('[data-btw-native-status]')].some(b => __e2e.visible(b) && b.getAttribute('aria-busy') === 'true')), 'ordinary composer must be labeled as waiting');
+			assert.ok(await evaluate(() => __e2e.composer() && __e2e.composerEl.isContentEditable), 'pending composer must remain editable');
+			await evaluate(() => __e2e.composerEl.focus());
+			if (method === 'enter') {
+				for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, page);
+			} else {
+				const point = await evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => __e2e.visible(b) && /^(Send message|发送消息)$/.test(b.getAttribute('aria-label') || '')); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+				for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 }, page);
+			}
+			await evaluate(() => __e2e.composerEl.focus());
+			for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'End', code: 'End', windowsVirtualKeyCode: 35, modifiers: 2 }, page);
+			await send('Input.insertText', { text: ' EDIT' }, page);
+			raceDraft += ' EDIT';
+			assert.equal(requests.length, 0, `${method} while nativeOpen is pending must not call model`);
+			await waitFor(() => __e2e.composer() && __e2e.composerEl.isContentEditable && __e2e.composerEl.innerText.includes('EDIT'), undefined, `${method}: pending draft remains editable`, 3000);
+			if (method === 'enter') await shot(join(evidence, 'pending-send.png'));
+			openGates.shift().end('ok');
+			await waitFor(shows, { active: true, draft: raceDraft }, `${method}: edited draft retained after nativeOpen`);
+			raceIds.push(await evaluate(() => __e2e.composerEl.closest('[data-conversation-session]').getAttribute('data-conversation-session')));
+			assert.equal(requests.length, 0, `${method} must not send after nativeOpen settles`);
+			assert.ok(await evaluate(toggle, true));
+			await waitFor(shows, { active: false, draft: raceDraft }, `${method}: return to ordinary composer`);
+			mile(`ok: pending nativeOpen blocks ${method} send and retains editable draft`);
+		}
+		await Promise.all(raceIds.map(id => waitForSessionCleanup(id, ['.btw-native-records', '.btw-native-workspace-records'])));
+		const { zstdDecompressSync } = await import('node:zlib');
+		for (const id of ordinaryIds) {
+			assert.ok(typeof id === 'string' && id.length && !raceIds.includes(id), 'inspect the source ordinary session, not a protected one');
+			for (const entry of (await sessionArtifacts(id, [])).filter(name => /\.jsonl(?:\.zstd)?$/.test(name))) {
+				const raw = await readFile(join(env.DSH_HOME, 'sessions', entry));
+				const text = (entry.endsWith('.zstd') ? zstdDecompressSync(raw) : raw).toString('utf8');
+				assert.ok(!text.includes(draft), 'an early send must not write the synthetic prompt to the ordinary session log');
+			}
+		}
+		mile('RESULT: PASS — controlled nativeOpen mouse and Enter race, no ordinary prompt or model call, temporary records cleaned');
+		return;
+	}
 	assert.ok(await evaluate(toggle, false));
 	await waitFor(shows, { active: true, draft }, 'draft carried into native temporary chat');
-	await evaluate(() => __e2e.composerEl.focus());
-	await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 }, page);
-	await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'End', code: 'End', windowsVirtualKeyCode: 35 }, page);
-	await send('Input.insertText', { text: ' EDITED-IN-TEMP' }, page);
-	await waitFor(shows, { active: true, draft: edited }, 'temporary edit');
-	assert.ok(await evaluate(toggle, true));
-	await waitFor(shows, { active: false, draft: edited }, 'edited draft carried back without sending');
-	mile('ok: ordinary → temporary → ordinary kept the edited draft');
-	await shot(SHOT_OK);
-	assert.equal(requests.length, 0, 'opening, editing and closing must not call the model');
-	assert.ok(await evaluate(toggle, false));
-	await waitFor(shows, { active: true, draft: edited }, 'draft enters a second temporary chat');
 	const composerSession = () => __e2e.composer() && __e2e.composerEl.closest('[data-conversation-session]')?.getAttribute('data-conversation-session');
+	const appendToDraft = async suffix => {
+		await evaluate(() => __e2e.composerEl.focus());
+		for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'End', code: 'End', windowsVirtualKeyCode: 35, modifiers: 2 }, page);
+		await send('Input.insertText', { text: suffix }, page);
+		edited += suffix;
+	};
+	const firstId = await evaluate(composerSession);
+	if (LATE_RESUME) {
+		lateResumeId = firstId;
+		assert.match(firstId, /^[a-f0-9-]{36}$/);
+		assert.ok(await evaluate(() => __e2e.clickSendButton()));
+		await waitFor(() => [...document.querySelectorAll('[data-conversation-session]')].some(el => __e2e.visible(el) && el.innerText.includes('OK，已记下。') && /\bCompleted in\b|已完成/.test(el.innerText)) && ![...document.querySelectorAll('button')].some(b => __e2e.visible(b) && /^(stop|停止生成|停止)$/i.test((b.getAttribute('aria-label') || b.getAttribute('title') || '').trim())), undefined, 'late-resume native reply completed', 10000);
+		assert.equal(await evaluate(composerSession), firstId);
+		assert.ok(requests.some(r => r.body?.messages?.some(m => m.role === 'user' && JSON.stringify(m.content).includes(draft))));
+		await shot(join(evidence, 'late-resume-reply.png'));
+		const dirs = ['.btw-native-records', '.btw-native-workspace-records'];
+		assert.ok((await sessionArtifacts(firstId, [])).length > 0, 'native session file exists before close');
+		assert.ok((await sessionArtifacts(firstId, dirs)).length > (await sessionArtifacts(firstId, [])).length, 'native recovery record exists before close');
+		assert.ok(await evaluate(toggle, true));
+		await waitFor(shows, { active: false, draft: '' }, 'late-resume returned to ordinary session');
+		await waitForSessionCleanup(firstId, dirs);
+		const events = nativeCloseEvents(firstId);
+		assert.ok(events.some(event => event.stage === 'close-request'), 'nativeClose request observed');
+		assert.ok(events.some(event => event.stage === 'after-idle-before-delete'), 'lookup reached the disposal/deletion gap');
+		assert.ok(events.some(event => event.stage === 'lookup' && !event.agent && event.reason?.includes('不能重新激活')), 'publication veto must reject the late activation');
+		assert.ok(events.some(event => event.stage === 'close-receipt' && event.burned), 'nativeClose explicitly acknowledges burned');
+		await seedMessage('BTW-ORDINARY-AFTER-CLOSE', 'ordinary session after late resume');
+		assert.notEqual(await evaluate(composerSession), firstId);
+		await waitFor(id => !window.__btwE2eWorkspaces.list.getSnapshot().items.some(w => w.sessionIds.includes(id)), firstId, 'workspace detached the retired id');
+		assert.deepEqual(await sessionArtifacts(firstId, dirs), [], 'the old files stayed absent while the ordinary chat ran');
+		await shot(join(evidence, 'late-resume-ordinary.png'));
+		mile('RESULT: PASS — late resume rejected, nativeClose burned, files and recovery records removed, ordinary session usable');
+		return;
+	}
+	await appendToDraft(' UNSENT');
+	await waitFor(shows, { active: true, draft: edited }, 'edited temporary draft');
+	assert.ok(await evaluate(toggle, true));
+	await waitFor(shows, { active: false, draft: edited }, 'unsent edit carried back to ordinary chat');
+	assert.ok(await evaluate(toggle, false));
+	await waitFor(shows, { active: true, draft: edited, previousId: firstId }, 'fresh temporary chat retained the draft');
+	const switchedIds = new Set([firstId, await evaluate(composerSession)]);
+	const A = 'qa-project', B = 'qa-project-b';
+	const checkDestination = async (workspace, previousId, label) => {
+		await waitFor(shows, { active: true, draft: edited, workspace, previousId }, label, 10000);
+		const id = await evaluate(composerSession);
+		assert.match(id, /^[a-f0-9-]{36}$/);
+		assert.equal(requests.length, 0, 'switching must not call the model');
+		return id;
+	};
+	for (let step = 1; step <= 24; step++) {
+		const from = step % 2 ? A : B, to = from === A ? B : A;
+		const round = Math.ceil(step / 2), previousId = await evaluate(composerSession);
+		if (step > 1) {
+			await appendToDraft(` R${round}${to === A ? 'A' : 'B'}`);
+			await waitFor(shows, { active: true, draft: edited, workspace: from }, `draft before switch ${step}`);
+		}
+		const trace = step <= 2 ? (to === B ? 'temporary-A-to-B' : 'temporary-B-to-A') : null;
+		const pick = await chooseWorkspace(to, trace);
+		const id = await checkDestination(to, previousId, `round ${round}, switch ${step} to ${to}`);
+		assert.ok(!switchedIds.has(id), 'different workspaces must get fresh protected sessions');
+		switchedIds.add(id);
+		if (trace) {
+			await finishTrace(trace, pick.rect, pick.menuProbe, pick.clicked);
+			await shot(to === B ? '/tmp/btw-native-workspace-b.png' : '/tmp/btw-native-workspace-a.png');
+		}
+		if (step === 10) {
+			// The host commits a reused view by retaining it a second time. Observe
+			// that projection directly; picker-frame teardown is only a visual event.
+			await evaluate(id => {
+				const s = window.__btwE2eServices;
+				const ref = s.sessions.retain(id, { source: 'controllerOperation' });
+				const info = s.sessions.retainInfo(id);
+				window.__btwCommitProbe = { ref, commit: null, unsubscribe: info.subscribe(() => {
+					const main = info.getSnapshot()?.retainedBy?.mainView ?? 0;
+					if (main > 1) window.__btwCommitProbe.commit = 'reused';
+					if (main === 0) window.__btwCommitProbe.commit = 'replaced';
+				}) };
+			}, id);
+			try {
+				await chooseWorkspace(to);
+				const commit = await waitFor(() => window.__btwCommitProbe.commit, undefined, 'host committed workspace reselection');
+				switchedIds.add(await checkDestination(to, commit === 'replaced' ? id : undefined, 'protected composer after same-workspace pick'));
+			} finally {
+				await evaluate(() => { __btwCommitProbe.unsubscribe(); __btwCommitProbe.ref.release(); delete window.__btwCommitProbe; });
+			}
+			await shot(join(evidence, 'round-5-reselected.png'));
+			mile('ok: reselecting the current workspace after round 5 kept temporary mode and the edited draft');
+		}
+		if (step === 24) await shot(join(evidence, 'round-12.png'));
+		if (to === A) mile(`ok: round ${round}/12 complete`);
+	}
+	await evaluate(() => __e2e.composerEl.focus());
+	for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'Home', code: 'Home', windowsVirtualKeyCode: 36, modifiers: 2 }, page);
+	await send('Input.insertText', { text: '/btw literal cross-workspace draft ' }, page);
+	edited = '/btw literal cross-workspace draft ' + edited;
+	await waitFor(shows, { active: true, draft: edited, workspace: A }, 'literal /btw draft before workspace switch');
+	const slashFrom = await evaluate(composerSession);
+	await chooseWorkspace(B);
+	const slashId = await checkDestination(B, slashFrom, 'literal /btw draft survives cross-workspace switch');
+	switchedIds.add(slashId);
+	assert.ok(!await evaluate(() => __e2e.visible(document.querySelector('.dsh-btw-modal'))), 'literal /btw draft must not open or be consumed by the side-question UI');
+	mile('ok: literal /btw draft survives workspace navigation');
 	const beforeId = await evaluate(composerSession);
 	assert.match(beforeId, /^[a-f0-9-]{36}$/);
 	assert.ok(await evaluate(() => __e2e.clickSendButton()));
@@ -528,16 +856,22 @@ async function verifyNativeDraft() {
 		mile('native composer retained after send: ' + ((await evaluate(composerSession)) === beforeId));
 		throw error;
 	});
+	await waitFor(() => [...document.querySelectorAll('[data-conversation-session]')].some(root =>
+		__e2e.visible(root) && /\bCompleted in\b|已完成/.test(root.innerText)) &&
+		![...document.querySelectorAll('button')].some(b => __e2e.visible(b) && /^(stop|停止生成|停止)$/i.test((b.getAttribute('aria-label') || b.getAttribute('title') || '').trim())), undefined, 'generation has ended', 10000);
 	assert.equal(await evaluate(composerSession), beforeId, 'same native conversation renders the assistant reply');
-	assert.ok(requests.some(r => r.body?.messages?.some(m => m.role === 'user' && JSON.stringify(m.content).includes(edited))));
+	assert.ok(requests.some(r => r.body?.messages?.some(m => m.role === 'user' && JSON.stringify(m.content).includes(edited))), 'explicitly sent draft reached the model');
 	assert.ok(await evaluate(() => __e2e.composerEl.innerText.trim() === ''), 'sent draft was consumed');
 	const recordDirs = ['.btw-native-records', '.btw-native-workspace-records'];
-	assert.ok((await sessionArtifacts(beforeId, recordDirs)).length > 0, 'native chat has storage to clean up');
+	assert.ok((await sessionArtifacts(beforeId, [])).length > 0, 'native chat has session storage to clean up');
+	assert.ok((await sessionArtifacts(beforeId, recordDirs)).length > (await sessionArtifacts(beforeId, [])).length, 'native chat has a recovery record to clean up');
 	await shot(SHOT_OK);
 	assert.ok(await evaluate(toggle, true));
 	await waitFor(shows, { active: false, draft: '' }, 'sent draft does not reappear in ordinary chat');
-	await waitForSessionCleanup(beforeId, recordDirs);
-	mile('RESULT: PASS — draft roundtrip, one explicit send, and session cleanup after exit');
+	await Promise.all([...switchedIds].map(id => waitForSessionCleanup(id, recordDirs)));
+	await shot('/tmp/btw-native-workspace-closed.png');
+	assert.deepEqual(traces.map(t => ({ label: t.label, anomalies: t.anomalies.length })).filter(t => t.anomalies), [], `painted composer changed during workspace selection; see ${evidence}/summary.json`);
+	mile('RESULT: PASS — 12 continuous workspace roundtrips, one explicit send, all session and recovery records cleaned, and sampled frame checks');
 }
 
 async function verifyAttachedChat() {

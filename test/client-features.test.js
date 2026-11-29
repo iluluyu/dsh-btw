@@ -239,17 +239,142 @@ test("native draft follows an explicit round trip without writing to an unrelate
 	normal.render(); env.render(entry).props.onClick(); await tick();
 	foreign.render(); assert.equal(foreign.input.draft, "untouched");
 	temp.render(); assert.equal(temp.input.draft, normal.input.draft);
-	temp.input.draft = "edited but unsent"; temp.render();
+	temp.input.draft = "/btw edited but unsent"; temp.render();
 	env.render(entry).props.onClick(); await tick(); normal.render();
-	assert.equal(normal.input.draft, "edited but unsent");
+	normal.render();
+	assert.equal(normal.input.draft, "/btw edited but unsent", "returned slash text is still a literal unsent draft");
 	env.render(entry).props.onClick(); await tick();
 	const second = composer("owned-2", ""); second.render();
-	assert.equal(second.input.draft, "edited but unsent");
+	assert.equal(second.input.draft, "/btw edited but unsent");
 	second.input.draft = ""; second.render(); // the native send committed its own draft
 	env.render(entry).props.onClick(); await tick(); normal.render();
 	assert.equal(normal.input.draft, "");
 	assert.deepEqual(env.calls.map(c => c[1]), ["nativeOpen", "nativeClose", "nativeOpen", "nativeClose"]);
 	assert.deepEqual(env.requests, [], "native draft support does not fetch optional BTW chunks");
+	env.cleanup();
+});
+
+test("native send gestures require a ready protected main composer until cancel, including after an open failure", async () => {
+	const f = nativeFixture(), pending = deferred(); let attempts = 0;
+	f.byId.source = { blank: false, cwd: "/native/project", retainedBy: {} }; f.select("source");
+	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, rpc: method => method !== "nativeOpen"
+		? { ok: true, value: { burned: true } } : (++attempts === 1 ? pending.promise : { ok: true, value: { sessionId: "owned" } }) });
+	const entry = env.registrations.get("conversation.header.leading");
+	function blocked(type, id, extra = {}) {
+		const control = { keydown: "[data-composer-input]", click: "[data-composer-card] button[aria-busy]", submit: "[data-composer-card]" }[type];
+		const root = { getAttribute: () => id };
+		let prevented = false;
+		env.dispatch(type, { type, key: "Enter", ...extra, target: { closest: selector => selector === "[data-conversation-session]" ? root : selector === control ? {} : null },
+			preventDefault() { prevented = true; }, stopImmediatePropagation() {} });
+		return prevented;
+	}
+	env.render(entry).props.onClick();
+	assert.equal(env.render(entry).props["aria-label"], "取消开启临时聊天");
+	for (const gesture of ["click", "keydown", "submit"]) assert.equal(blocked(gesture, "source"), true);
+	assert.equal(blocked("keydown", "source", { shiftKey: true }), false, "newline remains usable");
+	assert.equal(blocked("keydown", "source", { isComposing: true }), false, "IME confirmation remains usable");
+	assert.equal(blocked("keydown", "unrelated"), false);
+	pending.resolve({ ok: false, error: { message: "synthetic failure" } }); await tick();
+	assert.equal(blocked("click", "source"), true);
+	button(env.render(entry), "重试").props.onClick(); await tick();
+	assert.equal(blocked("keydown", "owned"), false);
+	f.byId.picker = { blank: true, retainedBy: {} }; f.select("picker");
+	assert.equal(blocked("keydown", "picker", { ctrlKey: true }), true, "guard the picker before reconciliation");
+	await tick(); env.render(entry).props.onClick();
+	assert.equal(blocked("click", "picker"), false, "cancel restores ordinary input");
+	env.cleanup();
+});
+
+test("a pending native open belongs to the exact source blank within its workspace", async () => {
+	const f = nativeFixture(), openings = [deferred(), deferred()];
+	for (const id of ["first", "second"]) f.byId[id] = { blank: true, cwd: "/native/project", retainedBy: {} };
+	f.select("first");
+	let count = 0;
+	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, rpc: method => method === "nativeOpen"
+		? openings[count++].promise : { ok: true, value: { burned: true } } });
+	const entry = env.registrations.get("conversation.header.leading"), dock = env.registrations.get("btw-ask");
+	const composer = (id, draft) => {
+		const input = { phase: "plain", draft };
+		env.render(dock, { sessionId: id, useInput: select => select(input), inputActions: { setDraft: text => { input.draft = text; } } }, id);
+		return input.draft;
+	};
+	composer("first", "old draft"); env.render(entry).props.onClick();
+	f.select("second"); composer("second", "new draft"); await tick();
+	assert.equal(count, 2);
+	openings[1].resolve({ ok: true, value: { sessionId: "owned-second" } }); await tick();
+	assert.equal(composer("owned-second", ""), "new draft");
+	openings[0].resolve({ ok: true, value: { sessionId: "owned-first" } }); await tick();
+	assert.deepEqual(f.navigation, [["open", "owned-second"]]);
+	assert.deepEqual(env.calls.filter(c => c[1] === "nativeClose").map(c => c[2].sessionId), ["owned-first"]);
+	env.render(entry).props.onClick(); await tick();
+	assert.deepEqual(f.navigation.at(-1), ["open", "second"]);
+	env.cleanup();
+});
+
+test("a late nativeOpen cannot select a view while the host still has two main references", async () => {
+	const f = nativeFixture(), opening = deferred();
+	for (const id of ["first", "second"]) f.byId[id] = { blank: true, cwd: "/native/project", retainedBy: {} };
+	f.select("first"); let count = 0;
+	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, rpc: method => {
+		if (method !== "nativeOpen") return { ok: true, value: { burned: true } };
+		return ++count === 1 ? opening.promise : { ok: true, value: { sessionId: "current" } };
+	} });
+	env.render(env.registrations.get("conversation.header.leading")).props.onClick();
+	f.byId.second.retainedBy.mainView = 1; f.notify();
+	opening.resolve({ ok: true, value: { sessionId: "stale" } }); await tick();
+	assert.deepEqual(f.navigation, []);
+	assert.deepEqual(env.calls.filter(call => call[1] === "nativeClose").map(call => call[2].sessionId), ["stale"]);
+	f.select(null); await tick(); assert.equal(count, 1, "no workspace fallback during a missing main projection");
+	f.select("second"); await tick(); assert.deepEqual(f.navigation, [["open", "current"]]);
+	env.cleanup();
+});
+
+test("native open failure stays on its selection, and revisiting that workspace starts a fresh attempt", async () => {
+	const f = nativeFixture(), opens = [];
+	const workspaces = workspaceChoices(["a", "b"].map(id => ({ workspaceId: id, path: `/${id}`, sessionIds: [id] })));
+	for (const id of ["a", "b"]) f.byId[id] = { blank: true, cwd: `/${id}`, retainedBy: {} };
+	f.select("a");
+	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, workspaces, rpc: (method, payload) => {
+		if (method !== "nativeOpen") return { ok: true, value: { burned: true } };
+		opens.push(payload.workspaceId);
+		return opens.length === 1 ? { ok: false, error: { message: "synthetic open error" } } : { ok: true, value: { sessionId: `owned-${payload.workspaceId}` } };
+	} });
+	const entry = env.registrations.get("conversation.header.leading");
+	env.render(entry).props.onClick(); await tick(); f.notify(); await tick();
+	assert.deepEqual(opens, ["a"], "projection updates must not retry a failed attempt");
+	f.select("b"); await tick(); f.select("a"); await tick();
+	assert.deepEqual(opens, ["a", "b", "a"]);
+	assert.deepEqual(f.navigation.at(-1), ["open", "owned-a"]);
+	env.cleanup();
+});
+
+test("a workspace pick carries the committed picker draft into the replacement temporary composer", async () => {
+	const f = nativeFixture(), openingB = deferred();
+	const workspaces = workspaceChoices(["a", "b"].map(id => ({ workspaceId: id, path: `/${id}`, sessionIds: [`blank-${id}`] })));
+	for (const id of ["a", "b"]) f.byId[`blank-${id}`] = { blank: true, cwd: `/${id}`, retainedBy: {} };
+	f.select("blank-a");
+	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, workspaces, rpc: (method, payload) => method === "nativeOpen"
+		? payload.workspaceId === "b" ? openingB.promise : { ok: true, value: { sessionId: "temp-a" } }
+		: { ok: true, value: { burned: true } } });
+	const entry = env.registrations.get("conversation.header.leading"), dock = env.registrations.get("btw-ask");
+	const composer = (id, text) => {
+		const input = { draft: text, phase: "plain" };
+		env.render(dock, { sessionId: id, useInput: fn => fn(input), inputActions: { setDraft: value => { input.draft = value; } } }, id);
+		return input.draft;
+	};
+	composer("blank-a", "initial"); env.render(entry).props.onClick(); await tick();
+	assert.equal(composer("temp-a", ""), "initial");
+	// The host picker moves the live draft into B's normal blank before navigation.
+	f.select("blank-b");
+	assert.equal(composer("blank-b", "/btw edited in A"), "/btw edited in A", "picker transfer must not execute slash commands");
+	await tick();
+	composer("blank-b", "/btw edited again while B opened");
+	openingB.resolve({ ok: true, value: { sessionId: "temp-b" } }); await tick();
+	assert.equal(composer("temp-b", ""), "/btw edited again while B opened");
+	composer("temp-b", ""); // explicit native send consumed the draft
+	env.render(entry).props.onClick(); await tick();
+	assert.equal(composer("blank-b", "/btw edited again while B opened"), "");
+	assert.deepEqual(env.calls.map(c => c[1]).sort(), ["nativeClose", "nativeClose", "nativeOpen", "nativeOpen"]);
 	env.cleanup();
 });
 
@@ -274,7 +399,7 @@ test("temporary mode selected before the workspace enters on registration and ab
 	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, workspaces, rpc: method => ({ ok: true, value: method === "nativeOpen" ? { sessionId: "owned" } : { burned: true } }) });
 	const entry = env.registrations.get("conversation.header.leading");
 	env.render(entry).props.onClick(); await tick();
-	assert.equal(env.render(entry).props["aria-pressed"], true, "the choice of temporary mode survives the workspace picker");
+	assert.equal(env.render(entry).props["aria-pressed"], "mixed", "the choice of temporary mode survives the workspace picker");
 	assert.deepEqual(env.calls, []); assert.equal(env.render(env.registrations.get("btw")), null);
 	workspaces.set([{ workspaceId: "picked", path: "/project", createdAt: "2026-01-01T00:00:00Z", sessionIds: [] }]); await tick(); await tick();
 	assert.deepEqual(JSON.parse(JSON.stringify(env.calls[0]?.[2])), { workspaceId: "picked" }, "a resolvable workspace enters without waiting for the picker's blank commit");
@@ -332,7 +457,7 @@ test("a workspace list that populates after mode start enters directly without r
 	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, workspaces, rpc: method => ({ ok: true, value: method === "nativeOpen" ? { sessionId: "owned" } : { burned: true } }) });
 	const entry = env.registrations.get("conversation.header.leading");
 	env.render(entry).props.onClick(); await tick();
-	assert.deepEqual(env.calls, []); assert.equal(env.render(entry).props["aria-pressed"], true);
+	assert.deepEqual(env.calls, []); assert.equal(env.render(entry).props["aria-pressed"], "mixed");
 	workspaces.set([{ workspaceId: "default", path: "/default", createdAt: "2026-01-01T00:00:00Z", sessionIds: [] }]); await tick(); await tick();
 	assert.deepEqual(JSON.parse(JSON.stringify(env.calls[0]?.[2])), { workspaceId: "default" }, "the desktop default workspace is inherited once it is observable");
 	assert.deepEqual(f.navigation, [["open", "owned"]]);
@@ -347,7 +472,7 @@ test("an unassigned picker blank stays visible until its workspace is known", as
 	env.render(entry).props.onClick(); await tick(); await tick();
 	f.byId.picker = { blank: true, retainedBy: {} }; f.select("picker"); await tick();
 	assert.deepEqual(f.navigation, [["open", "owned"]], "do not pull the user away from the workspace picker");
-	assert.equal(env.render(entry).props["aria-pressed"], true);
+	assert.equal(env.render(entry).props["aria-pressed"], "mixed");
 	f.byId.picker.cwd = "/w"; workspaces.set([{ ...item, sessionIds: ["picker"] }]); await tick();
 	assert.deepEqual(f.navigation, [["open", "owned"], ["open", "owned"]], "the committed choice returns to the existing temp conversation");
 	assert.equal(env.calls.filter(call => call[1] === "nativeOpen").length, 1);
@@ -377,6 +502,27 @@ test("independent picker commits do not exhaust a lifetime re-assertion budget",
 	assert.equal(f.navigation.filter(step => step[0] === "open").length, 6);
 	assert.equal(env.calls.filter(call => call[1] === "nativeClose").length, 0);
 	assert.equal(env.render(entry).props["aria-pressed"], true); env.cleanup();
+});
+
+test("a workspace switch waits for its main view instead of reopening the previous workspace", async () => {
+	const f = nativeFixture();
+	const workspaces = workspaceChoices(["a", "b"].map(id => ({ workspaceId: id, path: "/" + id, sessionIds: ["blank-" + id] })));
+	for (const id of ["a", "b"]) f.byId["blank-" + id] = { blank: true, cwd: "/" + id, retainedBy: {} };
+	f.select("blank-a");
+	let opens = 0;
+	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, workspaces, rpc: method => ({ ok: true, value: method === "nativeOpen"
+		? { sessionId: `temp-${++opens}` } : { burned: true } }) });
+	const entry = env.registrations.get("conversation.header.leading");
+	env.render(entry).props.onClick(); await tick();
+	for (let i = 0; i < 24; i++) {
+		f.select(null); await tick();
+		assert.equal(opens, i + 1, "an empty projection is not a new workspace selection");
+		assert.equal(env.calls.filter(c => c[1] === "nativeClose").length, i);
+		f.select(i % 2 ? "blank-a" : "blank-b"); await tick();
+		assert.equal(f.byId[`temp-${i + 2}`]?.retainedBy.mainView, 1);
+	}
+	assert.equal(env.render(entry).props["aria-pressed"], true);
+	env.cleanup();
 });
 
 test("an explicit DSH New Session navigation keeps its committed normal blank", async () => {
@@ -427,6 +573,34 @@ test("New Session exits to a fresh normal blank if DSH reuses the active tempora
 	env.cleanup();
 });
 
+test("reselecting the current workspace can reuse the owner without consuming a later New Session action", async () => {
+	const f = nativeFixture();
+	f.byId.blank = { blank: true, cwd: "/native/project", retainedBy: {} }; f.select("blank");
+	let token, expanded = false;
+	f.layout.beginNavigation = () => { token?.abort(); token = new AbortController(); return token.signal; };
+	// No View Transition support: navigation decisions must not depend on the visual bridge.
+	const hero = { querySelector: () => picker };
+	const picker = { closest: selector => selector.startsWith("button") ? picker : hero, getAttribute: () => String(expanded), isConnected: true };
+	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, rpc: method => ({ ok: true, value: method === "nativeOpen" ? { sessionId: "owned" } : { burned: true } }) });
+	const entry = env.registrations.get("conversation.header.leading");
+	env.render(entry).props.onClick(); await tick();
+	const reuseMain = () => {
+		f.byId.owned.retainedBy.mainView = 2; f.notify();
+		f.select("owned");
+	};
+	for (let pick = 0; pick < 6; pick++) {
+		f.layout.beginNavigation(); // prior navigation cancelled before a main view commit
+		env.dispatch("click", { target: picker }); expanded = true;
+		f.layout.beginNavigation(); expanded = false; reuseMain(); await tick();
+		assert.equal(env.render(entry).props["aria-pressed"], true);
+	}
+	assert.deepEqual(env.calls.map(call => call[1]), ["nativeOpen"]);
+	f.layout.beginNavigation(); reuseMain(); await tick();
+	assert.equal(env.render(entry).props["aria-pressed"], false);
+	assert.deepEqual(env.calls.map(call => call[1]), ["nativeOpen", "nativeClose"]);
+	env.cleanup();
+});
+
 test("a host that keeps forcing the same known blank stops re-asserting and exits temporary mode cleanly", async () => {
 	const f = nativeFixture(), workspaces = workspaceChoices([{ workspaceId: "w", path: "/w", createdAt: "2026-01-01T00:00:00Z", sessionIds: [] }]);
 	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, workspaces, rpc: method => ({ ok: true, value: method === "nativeOpen" ? { sessionId: "owned" } : { burned: true } }) });
@@ -447,7 +621,7 @@ test("transient double mainView projections wait instead of killing temporary mo
 	f.byId.hist = { retainedBy: { mainView: 1 } }; f.byId.bl = { blank: true, retainedBy: { mainView: 1 } };
 	env.render(entry).props.onClick(); await tick(); await tick();
 	assert.deepEqual(env.calls, [], "an ambiguous mid-navigation projection is ignored, not fatal");
-	assert.equal(env.render(entry).props["aria-pressed"], true);
+	assert.equal(env.render(entry).props["aria-pressed"], "mixed");
 	f.byId.bl.retainedBy.mainView = 0; f.notify(); await tick(); await tick();
 	assert.deepEqual(JSON.parse(JSON.stringify(env.calls[0]?.[2])), { workspaceId: "workspace-one" });
 	assert.deepEqual(f.navigation, [["open", "owned"]]);
@@ -494,7 +668,7 @@ test("an active temporary conversation follows a workspace picker navigation wit
 	f.byId["blank-b"] = { blank: true, updatedAt: 2, retainedBy: {} };
 	f.select("blank-b"); await tick(); clock.flush(); await tick();
 	assert.deepEqual(f.navigation, [["open", "owned-a"]], "an unassigned selection waits for its workspace projection");
-	assert.equal(env.render(entry).props["aria-pressed"], true);
+	assert.equal(env.render(entry).props["aria-pressed"], "mixed");
 	workspaces.set([a, b]); await tick(); await tick();
 	assert.deepEqual(f.navigation, [["open", "owned-a"], ["open", "owned-b"]]);
 	assert.equal(env.render(entry).props["aria-pressed"], true);
@@ -564,7 +738,7 @@ test("web without a workspace arms temporary mode quietly without creating an ex
 	const entry = env.registrations.get("conversation.header.leading");
 	env.render(entry).props.onClick(); await tick();
 	assert.equal(env.calls.length, 0); assert.deepEqual(f.navigation, []);
-	assert.equal(env.render(entry).props["aria-pressed"], true);
+	assert.equal(env.render(entry).props["aria-pressed"], "mixed");
 	assert.equal(env.render(env.registrations.get("btw")), null); env.cleanup();
 });
 test("desktop blank workspace selection follows the native recent-workspace rule and stable ties", async () => {
@@ -640,6 +814,39 @@ test("native temporary mode inherits the selected blank's actual preset", async 
 	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, rpc: method => ({ ok: true, value: method === "nativeOpen" ? { sessionId: "owned" } : { burned: true } }) });
 	env.render(env.registrations.get("conversation.header.leading")).props.onClick(); await tick(); await tick();
 	assert.deepEqual(JSON.parse(JSON.stringify(env.calls.find(call => call[1] === "nativeOpen")[2])), { workspaceId: "workspace-one", agentPreset: "creative" });
+	env.cleanup();
+});
+
+test("workspace frame stays until the new hero is ready and is released on interruption", async () => {
+	const f = nativeFixture(), clock = backgroundClock(), held = [], observers = [];
+	const workspaces = workspaceChoices(["a", "b"].map(id => ({ workspaceId: id, path: "/" + id, sessionIds: ["blank-" + id] })));
+	for (const id of ["a", "b"]) f.byId["blank-" + id] = { blank: true, cwd: "/" + id, retainedBy: {} };
+	f.select("blank-a");
+	let signal, menuOpen = false, ready = false;
+	f.layout.beginNavigation = () => { signal?.abort(); signal = new AbortController(); return signal.signal; };
+	const preset = { textContent: "Standard" };
+	const scope = { setAttribute() {}, removeAttribute() {}, startViewTransition(update) { update(); const done = deferred();
+		const frame = { finished: done.promise, ready: Promise.resolve(), skipTransition() { this.skipped = true; done.resolve(); } }; held.push(frame); return frame; },
+		querySelector: () => ({ querySelector: sel => sel.startsWith("button") ? ready && preset : { innerText: "" } }) };
+	const button = { isConnected: true, getAttribute: () => String(menuOpen), closest: sel => sel.startsWith("button") ? button : hero };
+	const hero = { closest: () => scope, querySelector: sel => sel.includes(":not") ? preset : button };
+	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, workspaces, ...clock,
+		document: { querySelector: sel => sel.endsWith('[data-content-phase="hero"]') ? hero : null }, browser: { getComputedStyle: () => ({ display: "block" }) },
+		MutationObserver: class { constructor(fn) { this.check = fn; observers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
+		rpc: (method, args) => ({ ok: true, value: method === "nativeOpen" ? { sessionId: "temp-" + args.workspaceId } : { burned: true } }) });
+	const entry = env.registrations.get("conversation.header.leading");
+	env.render(entry).props.onClick(); await tick();
+	assert.equal(held.length, 0, "an ordinary open does not snapshot the page");
+	const openMenu = () => { env.dispatch("click", { target: button }); menuOpen = true; };
+	openMenu(); f.layout.beginNavigation(); menuOpen = false;
+	f.select("blank-b"); await tick(); observers[0].check();
+	assert.equal(held[0].skipped, undefined, "an incomplete preset seat is not exposed");
+	ready = true; observers[0].check(); await held[0].finished;
+	assert.ok(held[0].skipped && observers[0].disconnected); assert.equal(clock.size(), 0);
+	openMenu(); menuOpen = false; observers[1].check();
+	assert.ok(held[1].skipped, "dismissing the picker does not leave a frozen conversation");
+	openMenu(); f.layout.beginNavigation(); env.dispatch("keydown", {}); await held[2].finished;
+	assert.ok(held[2].skipped && observers[2].disconnected); assert.equal(clock.size(), 0);
 	env.cleanup();
 });
 
@@ -755,7 +962,7 @@ test("a second click exits temporary mode immediately and the late id is removed
 		: { ok: true, value: { burned: true } } });
 	const entry = env.registrations.get("conversation.header.leading");
 	env.render(entry).props.onClick(); await tick();
-	assert.equal(env.render(entry).props["aria-pressed"], true);
+	assert.equal(env.render(entry).props["aria-pressed"], "mixed");
 	env.render(entry).props.onClick();
 	assert.equal(env.render(entry).props["aria-pressed"], false);
 	pending.resolve({ ok: true, value: { sessionId: "owned-1" } }); await tick(); await tick();
@@ -964,7 +1171,7 @@ test("pending workspace discovery keeps temporary mode armed without using stale
 	const env = await setup({}, { lazy: true, layout: f.layout, workspace: f, workspaces: { list: { getSnapshot: () => snapshot } } });
 	const entry = env.registrations.get("conversation.header.leading");
 	env.render(entry).props.onClick(); await tick();
-	assert.deepEqual(env.calls, []); assert.equal(env.render(entry).props["aria-pressed"], true);
+	assert.deepEqual(env.calls, []); assert.equal(env.render(entry).props["aria-pressed"], "mixed");
 	assert.equal(env.render(env.registrations.get("btw")), null); env.cleanup();
 });
 test("catalog failure needs explicit retry while record removal retries independently", async () => {
@@ -1416,7 +1623,7 @@ test("optional services do not prevent activation", async () => {
 	assert.ok(env.registrations.has("btw"));
 });
 
-test("the native temporary chat switch is independent of the conversation header and keeps the active exit", async () => {
+test("the native temporary chat switch is independent of the conversation header and keeps the pending cancel action", async () => {
 	const env = await setup({ showAskChip: false, showTempEntry: false });
 	const globalEntry = env.registrations.get("conversation.header.leading"), header = env.registrations.get("btw-temp");
 	assert.equal(env.render(env.registrations.get("btw-trigger")), null);
@@ -1428,7 +1635,7 @@ test("the native temporary chat switch is independent of the conversation header
 	const toggle = label => all(card, n => n.type === "input" && n.props["aria-label"] === label)[0];
 	toggle("临时聊天").props.onChange({ target: { checked: false } }); await tick();
 	const exit = env.render(globalEntry);
-	assert.equal(exit.props["aria-label"], "结束临时聊天");
+	assert.equal(exit.props["aria-label"], "取消开启临时聊天");
 	exit.props.onClick();
 	toggle("右上角入口").props.onChange({ target: { checked: true } }); await tick();
 	assert.equal(env.render(globalEntry), null);

@@ -26,6 +26,8 @@ $DSH_HOME/.btw-native-workspaces/_no-cwd/<uuid>/  # 独占空 workspace（原生
 $DSH_HOME/.btw-native-workspace-records/          # workspace 注册/意图 sidecar
 ```
 
+**退出与迟到激活**：从 `nativeClose` 开始到回收完成，本插件通过 DSH 公开的同步 `session/created` 通知拒绝再次发布该临时 ID；已确认清理的 ID 在当前插件实例内仍受保护。原 Agent 释放且空闲后，插件核验恢复记录和目录，再通过 `sessionPersistence.open(id, 'write')` 获取该日志的独占写句柄，复核身份后删除。若恢复操作已取得写权但尚未发布 Session，本次关闭保留文件及记录，等写权释放后重试。只有该 ID 确认无持久日志才按空会话处理。此保护不授权插件释放其他调用者的 Agent，也不扩大原有跨进程保证。
+
 `nativeClose` 需要 `{sessionId}` 且必须返回 `burned: true`。关闭顺序：拒写标记 retain → `dispose` → `whenIdle` → 删本人 JSONL 与空目录 → 移除专属 workspace 注册（先注册后目录）→ 删恢复记录 → 只清理本人 archive/pin 条目。隔离浏览器实测：关闭后 session 目录、project 目录、workspace 目录、records 全无，workspace registry 回到空，只剩 `.btw-native-deny/<uuid>.json` 永久墓碑；临时 workspace 打开期间作为「btw」分组出现在宿主工作区列表，关闭即消失。算法与实证见 [原生清理算法](native-cleanup-algorithms.md)。
 
 不承诺：不是 OS 沙箱（普通 preset 权限策略仍适用）；共享附件 blob 不删；不做安全擦除；不保证绕过 gate 的写入；跨进程互斥/并发宿主/断电等场景未覆盖。验证：`npm run check`、`npm test`（198/198）、`git diff --check`、`scripts/native-cache-backend-probe.mjs`、`scripts/native-cache-cross-process-probe.mjs`、`scripts/smoke-isolated.mjs`、`npm pack --dry-run`（15 files）均通过；隔离 Web 宿主实测打开→原生发送→回答→结束→无残留。
