@@ -4,8 +4,9 @@
 // stub answers every model call, an isolated HOME hosts dsh web, and a system
 // Chromium is driven over raw CDP using a clean temporary browser profile.
 //
-// Run: node scripts/smoke-on-demand-browser.mjs [--keep] [--supplement | --scroll | --retry | --native-draft | --native-race | --native-late-resume]
+// Run: node scripts/smoke-on-demand-browser.mjs [--keep] [--selection | --supplement | --scroll | --retry | --native-draft | --native-race | --native-late-resume]
 // Env: CHROME_BIN (default /usr/sbin/chromium), DSH_BIN (default dsh).
+// --selection also exercises Outline when OUTLINE_DIR points at its checkout.
 // --native-draft compares Chromium's painted frames with python3 + Pillow.
 // Round 5 also reselects the current workspace before continuing to round 12.
 //
@@ -28,6 +29,11 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
 const KEEP = process.argv.includes('--keep');
+const SELECTION = process.argv.includes('--selection');
+const OUTLINE = SELECTION && process.env.OUTLINE_DIR;
+const QUOTE = '青岚计划将在周五开始';
+const ASK = '计划何时开始？';
+const REPLY = '计划在周五开始。';
 const SUPPLEMENT = process.argv.includes('--supplement');
 const RETRY = process.argv.includes('--retry');
 const SCROLL = process.argv.includes('--scroll');
@@ -35,7 +41,7 @@ const NATIVE_RACE = process.argv.includes('--native-race');
 const LATE_RESUME = process.argv.includes('--native-late-resume');
 const NATIVE_DRAFT = process.argv.includes('--native-draft') || NATIVE_RACE || LATE_RESUME;
 assert.ok(!(NATIVE_RACE && LATE_RESUME));
-assert.ok([SUPPLEMENT, RETRY, SCROLL, NATIVE_DRAFT].filter(Boolean).length <= 1);
+assert.ok([SELECTION, SUPPLEMENT, RETRY, SCROLL, NATIVE_DRAFT].filter(Boolean).length <= 1);
 const RETRY_THOUGHT = 'RETRY-FIRST-THOUGHT';
 let retryStarted = false;
 const CHROME_BIN = process.env.CHROME_BIN || '/usr/sbin/chromium';
@@ -117,7 +123,10 @@ const stub = createServer((req, res) => {
 			: Array.isArray(m?.content) ? m.content.map((b) => b?.text ?? '').join('') : '';
 		const messages = body?.messages ?? [];
 		let text = null, toolCalls = null;
-		if (SUPPLEMENT) {
+		if (SELECTION) {
+			const child = messages.find(m => m.role === 'user' && flat(m).includes(FRAME_CHILD));
+			text = child && flat(child).includes(QUOTE) ? REPLY : SEED_OK + ' ' + QUOTE + '，其余安排另行通知。';
+		} else if (SUPPLEMENT) {
 			const childMessage = messages.find((m) => m.role === 'user' && flat(m).includes(FRAME_CHILD));
 			const readTexts = [];
 			for (const m of messages) {
@@ -294,6 +303,12 @@ if (NATIVE_RACE) {
 const patchPath = join(root, 'patch.yml');
 let rel = relative(dirname(patchPath), plugin).replaceAll('\\', '/');
 if (!rel.startsWith('.')) rel = './' + rel;
+if (OUTLINE) {
+	// Exercise both bundles through the real plugin manager in this fresh profile.
+	for (const cwd of [dirname(dirname(plugin)), OUTLINE]) {
+		await promisify(execFile)(DSH_BIN, ['plugin', '--profile', 'web', 'add', '.', '--offline'], { cwd, env, timeout: 20000 });
+	}
+}
 const workspaceProbe = join(root, 'workspace-probe.mjs');
 if (NATIVE_DRAFT) await writeFile(workspaceProbe, `export const inject = ['workspaceRegistry'];
 export async function apply(ctx) {
@@ -321,8 +336,7 @@ await writeFile(patchPath, `- insert:
       config:
         provider: ${MODEL.provider}
         model: ${MODEL.model}
-    - id: btw
-      name: ${JSON.stringify(rel)}
+${OUTLINE ? '' : '    - id: btw\n      name: ' + JSON.stringify(rel)}
 `);
 dshChild = spawn(DSH_BIN, ['--profile', 'web', '--patch', patchPath, '--host', '127.0.0.1', '--port', '0', '--no-open'], {
 	cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32',
@@ -546,7 +560,10 @@ try {
 	mile('ok: web app loaded, host composer ready');
 
 	if (NATIVE_DRAFT) await verifyNativeDraft();
-	else await verifyAttachedChat();
+	else {
+		await verifyAttachedChat();
+		mile('RESULT: PASS — side question checks and cleanup');
+	}
 } catch (error) {
 	failed = true;
 	mile(`FAIL: ${(error && error.stack) || error}`);
@@ -554,6 +571,7 @@ try {
 		await shot(SHOT_FAIL);
 		console.error(await evaluate(() => ({
 			panel: document.querySelector('.dsh-btw-modal')?.innerText,
+			nativeError: document.querySelector('.dsh-btw-open-error [role="status"]')?.title,
 			buttons: [...document.querySelectorAll('button')].filter(__e2e.visible).map(b => [b.textContent.trim().slice(0, 50), b.getAttribute('aria-label'), b.disabled]).slice(0, 50),
 		})));
 	} catch { /* browser may be gone */ }
@@ -583,6 +601,8 @@ async function verifyNativeDraft() {
 		return !!button;
 	};
 	const shows = ({ active, draft, previousId, workspace }) => {
+		const error = document.querySelector('.dsh-btw-open-error [role="status"]');
+		if (error) throw new Error(error.title);
 		if (!__e2e.composer() || !__e2e.composerEl.isContentEditable) return false;
 		const id = __e2e.composerEl.closest('[data-conversation-session]')?.getAttribute('data-conversation-session');
 		if (!id || id === previousId) return false;
@@ -874,7 +894,128 @@ async function verifyNativeDraft() {
 	mile('RESULT: PASS — 12 continuous workspace roundtrips, one explicit send, all session and recovery records cleaned, and sampled frame checks');
 }
 
+async function verifyOutline() {
+	const point = await waitFor(() => {
+		const marks = document.querySelectorAll('#dsh-outline-root .ol-markBtn');
+		if (marks.length !== 2 || !__e2e.visible(marks[0])) return false;
+		const r = marks[0].getBoundingClientRect();
+		return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+	}, null, 'Outline marks', 5000);
+	await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point }, page);
+	await waitFor(() => document.querySelector('.ol-preview')?.innerText.includes('蓝色方案'), null, 'first turn preview', 5000);
+	await waitFor(() => {
+		const favorite = document.querySelector('.ol-preview .ol-favButton');
+		if (!favorite) return false;
+		favorite.click();
+		return true;
+	}, null, 'bookmark button', 3000);
+	await waitFor(() => document.querySelector('.ol-favDot') !== null, null, 'bookmark saved', 3000);
+	await wait(450);
+	await shot('/tmp/outline-04-preview.png');
+	await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 200, y: 300 }, page);
+	for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'f', code: 'KeyF', modifiers: 2, windowsVirtualKeyCode: 70 }, page);
+	await waitFor(() => document.activeElement?.matches('.ol-searchInput'), null, 'Outline search input', 5000);
+	await send('Input.insertText', { text: '蓝色方案' }, page);
+	await waitFor(() => document.querySelector('.ol-resultItem')?.innerText.includes('蓝色方案'), null, 'search result', 5000);
+	await wait(350);
+	await shot('/tmp/outline-04-search.png');
+	await evaluate(() => document.querySelector('.ol-resultItem').click());
+	await waitFor(() => !document.querySelector('.ol-searchInput'), null, 'return to conversation');
+	mile('ok: Outline two turns, hover preview, Ctrl+F and result navigation');
+}
+
+async function verifySelection() {
+	const rect = await evaluate(quote => {
+		const el = [...document.querySelectorAll('[data-chat-flow-kind="assistant-step"]')].at(-1);
+		const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+		while (walker.nextNode()) {
+			const node = walker.currentNode, i = node.data.indexOf(quote);
+			if (i < 0) continue;
+			const range = document.createRange();
+			range.setStart(node, i);
+			range.setEnd(node, i + quote.length);
+			const r = range.getBoundingClientRect();
+			return { left: r.left + 1, right: r.right - 1, y: r.top + r.height / 2 };
+		}
+	}, QUOTE);
+	assert.ok(rect);
+	const mouse = (type, x, y, buttons) => send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons, clickCount: 1 }, page);
+	await mouse('mousePressed', rect.left, rect.y, 1);
+	await mouse('mouseMoved', rect.right, rect.y, 1);
+	await mouse('mouseReleased', rect.right, rect.y, 0);
+	const point = await waitFor(() => {
+		const button = document.querySelector('[data-selection-action-bar] .dsh-btw-selection');
+		if (!__e2e.visible(button)) return false;
+		const r = button.getBoundingClientRect();
+		return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+	}, null, 'native selection pill with BTW', 5000);
+	await shot('/tmp/btw-04-selection.png');
+	const before = requests.length;
+	await mouse('mousePressed', point.x, point.y, 1);
+	await mouse('mouseReleased', point.x, point.y, 0);
+	await waitFor(quote => document.querySelector('.dsh-btw-inline .dsh-btw-reading blockquote')?.textContent === quote, QUOTE, 'selected text in right sidebar', 6000);
+	await wait(550);
+	await shot('/tmp/btw-04-reading.png');
+	const disclosure = '.dsh-btw-reading [data-disclosure-row]';
+	await evaluate(selector => document.querySelector(selector).click(), disclosure);
+	await waitFor(quote => document.querySelector('.dsh-btw-reading [data-quote-preview-text]')?.textContent === quote, QUOTE, 'native collapsed quote', 3000);
+	await evaluate(selector => document.querySelector(selector).click(), disclosure);
+	await waitFor(quote => document.querySelector('.dsh-btw-reading blockquote')?.textContent === quote, QUOTE, 'expanded quote', 3000);
+	assert.equal(requests.length, before, 'reading does not call the model');
+	await evaluate(() => document.querySelector('.dsh-btw-inline textarea').focus());
+	await send('Input.insertText', { text: ASK }, page);
+	await evaluate(() => document.querySelector('.dsh-btw-inline .dsh-btw-go').click());
+	await waitFor(reply => {
+		const el = document.querySelector('.dsh-btw-inline');
+		return el?.querySelector('.dsh-btw-msg.agent')?.innerText.trim() === reply && !el.querySelector('[aria-busy="true"], .dsh-btw-caret');
+	}, REPLY, 'completed reply in right sidebar', 8000);
+	const child = requests.slice(before).filter(r => r.raw.includes(ASK));
+	assert.equal(child.length, 1);
+	assert.ok(child[0].raw.includes(QUOTE));
+	assert.doesNotMatch(child[0].raw, /蓝色方案|其余安排另行通知|请核对青岚计划/);
+	assert.equal(await evaluate(() => document.querySelector('.dsh-btw-native-bubble [data-quote-preview-text]')?.textContent), QUOTE);
+	await shot('/tmp/btw-04-reply.png');
+	mile('ok: selection-only question sent, neighboring content excluded, reply complete');
+	await closeSideQuestion('结束临时聊天');
+	if (OUTLINE) {
+		await evaluate(() => document.querySelector('button[aria-label="Plugins"], button[aria-label="插件"]').click());
+		const openPlugin = async name => waitFor(name => {
+			const label = document.querySelector('button[aria-label="' + name + '"]');
+			if (!label) return false;
+			label.click();
+			return true;
+		}, name, name + ' in plugin manager', 4000);
+		await openPlugin('dsh-btw');
+		await waitFor(() => __e2e.visible(document.querySelector('.dsh-btw-settings')), null, 'BTW settings', 4000);
+		await openPlugin('dsh-ui-outline');
+		await waitFor(() => __e2e.visible(document.querySelector('.ol-card .ol-scale')), null, 'Outline settings', 4000);
+		await evaluate(() => document.querySelector('.ol-card .ol-scale button').click());
+		await waitFor(() => document.querySelector('.ol-card .ol-scale button')?.getAttribute('aria-selected') === 'true', null, 'left side selected', 4000);
+		await wait(350);
+		await shot('/tmp/outline-04-settings.png');
+		const session = await evaluate(() => {
+			const label = [...document.querySelectorAll('span, a, [role="button"]')].find(b => __e2e.visible(b) && b.textContent.startsWith('OK，已记下。') && b.textContent.includes('青岚计划'));
+			const r = label.getBoundingClientRect();
+			return { x: r.left + 16, y: r.top + r.height / 2 };
+		});
+		await mouse('mousePressed', session.x, session.y, 1);
+		await mouse('mouseReleased', session.x, session.y, 0);
+		await waitFor(() => document.querySelector('#dsh-outline-root')?.dataset.side === 'left', null, 'rail moved left', 4000);
+		await wait(350);
+		await shot('/tmp/outline-04-left.png');
+		mile('ok: plugin settings, Outline rail moved to the left');
+	}
+}
+
 async function verifyAttachedChat() {
+	if (SELECTION) {
+		await seedMessage('第一条记录：蓝色方案用于周会。', 'first turn');
+		await seedMessage('第二条记录：请核对青岚计划的时间。', 'second turn');
+		await waitFor(() => document.querySelectorAll('[data-chat-flow-kind="assistant-step"]').length >= 2, null, 'two assistant turns');
+		if (OUTLINE) await verifyOutline();
+		await verifySelection();
+		return;
+	}
 	// Session B (other source, private) first; a NEW session then becomes A and stays current,
 	// so no sidebar navigation back is needed.
 	await seedMessage(MSG_PRIVATE, 'session B private message');
@@ -1116,16 +1257,20 @@ async function verifyAttachedChat() {
 		assert.match(answer.text, new RegExp(NEEDLE), 'docked answer must echo the needle (proves the child consumed the snippet)');
 		console.log(`requests_total=${requests.length} child_turns=1 excerpts=${answer.count}`);
 	}
+	await closeSideQuestion('关闭侧问面板');
+}
+
+async function closeSideQuestion(label) {
 	const records = await readdir(join(env.DSH_HOME, '.btw-temp-records'));
 	const ids = records.filter(file => /^[a-f0-9-]{36}\.json$/.test(file)).map(file => file.slice(0, -5));
 	assert.equal(ids.length, 1, 'one active side question has one recovery record');
-	assert.ok(await evaluate(() => {
-		const button = document.querySelector('button[aria-label="关闭侧问面板"]');
+	assert.ok(await evaluate(label => {
+		const button = document.querySelector('.dsh-btw-modal button[aria-label="' + label + '"]');
 		if (!button || button.disabled) return false;
 		button.click();
 		return true;
-	}));
-	await waitFor(() => !document.querySelector('[aria-label="btw 侧问小窗"]'), undefined, 'side question panel closed');
+	}, label));
+	await waitFor(() => !document.querySelector('.dsh-btw-modal'), undefined, 'side question panel closed');
 	await waitForSessionCleanup(ids[0], ['.btw-temp-records']);
-	mile('RESULT: PASS — side question answered, session files and recovery record removed after closing');
+	mile('ok: side question answered, session files and recovery record removed after closing');
 }

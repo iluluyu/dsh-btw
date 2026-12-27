@@ -64,6 +64,12 @@ child 流程的全局新建不带 cwd/父会话，强制无父上下文；原生
 - 无来源 btw 经 `/btw nativeOpen` 创建独占普通 root Session 并用公开 `uiWorkspace.openSession(id)` 打开完整 DSH 原生 conversation（原生 composer、`+`、权限/模型选择、思考与消息渲染均由宿主提供）；btw 只负责作用域虚线描边与「临时聊天」状态入口。
 - 创建前必须由 `session_projcache` 保护路由落持久拒写标记（pre-create tombstone），未启用或门未绑定时拒绝创建；共享附件 blob 不删、不做安全擦除。细节见 [cleanup.md](cleanup.md)。
 
+## 选区右栏（DSH 0.4）
+
+- 注册 `conversation.chat.selection-actions`，由宿主的引用插件决定可选范围。点击时通过 `readText()` 取当下选段，清除选区并关闭工具条。没有该槽位的宿主保留原来的入口，不另挂全局 DOM 选区监听。
+- 同一来源复用独立的选段侧问，不复用已经载入其他上下文的子会话。打开只读，不创建子会话。原生 `DisclosureRow` 展开显示可选取的纯文本，折叠和已发引用复用 `QuotePreview`，用户消息复用 `UserMessageBubble`，按钮和侧栏使用宿主组件与服务。
+- 选段与问题草稿分离。发送时固定本轮选段，服务端仅在 `none` 模式接受并按不可信资料封装；超过 48,000 UTF-16 单位只读，不截断。后续追问沿用子会话历史，不重新附上已发送的选段。
+
 ## 按需上下文与 DSH 复用
 
 - 「按需引用当前对话」仅在本轮发送且选中该模式时检索，使用公开 `remote.session.events` 读取来源会话固定切点的有界分页（最多 16 页、8192 事件、2 Mi UTF-16 单位、限时 10 秒），本地排序后每轮引用最多 4 段、每段至多 800 UTF-16 单位，并标记为参考数据；省掉独立模型搜索阶段，不要求所选模型支持工具调用。

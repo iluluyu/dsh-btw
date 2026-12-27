@@ -17,6 +17,13 @@ function packageFixture(name, source) {
 	return dir;
 }
 for (const name of childPackages) packageFixture(name, `export default { name: ${JSON.stringify(name)}, apply() {} };`);
+packageFixture("dsh-subagent", `
+	export function captureDelegatedPolicyOverrides(parent) { return { execHosts: parent.execHosts }; }
+	export function appendDelegatedPolicyOverrides(childCtx, session, overrides) {
+		if (!childCtx.plugin || !overrides) throw new Error("0.4 requires child context and policy");
+		session.append("approval/policy", { policy: overrides.approvalPolicy, source: "delegation" });
+	}
+`);
 packageFixture("dsh-home-paths", `import { join } from "node:path"; export const dshHomePath = (...s) => join(${JSON.stringify(home)}, ...s);`);
 installJsonlProbeFixture(packageFixture);
 writeFileSync(join(home, "package.json"), JSON.stringify({ name: "mock-dsh", version: "0.2.2-rc.1" }));
@@ -157,7 +164,7 @@ test("temporary chat routes open/send/poll/close and cleans up its child", async
 	writeFileSync(sibling, "unrelated session");
 	const fixture = host(t, {
 		sessionPersistence: persistence,
-		agents: { async create(options) {
+		agents: { get: id => id === "remote" ? { session: { header: { id } }, execHosts: { host: { id: "remote" } } } : undefined, async create(options) {
 			creation = options;
 			const record = join(home, ".btw-temp-records", `${options.sessionId}.json`);
 			assert.equal(existsSync(record), true, "recovery record precedes child creation");
@@ -194,6 +201,9 @@ test("temporary chat routes open/send/poll/close and cleans up its child", async
 			return { dispose: async () => { disposed++; }, agent: child };
 		} },
 	});
+	const remote = await fixture.call("open", { cwd: home, parentSessionId: "remote" });
+	assert.equal(remote.ok, false);
+	assert.match(remote.error.message, /远程执行主机/);
 	const opened = await fixture.call("open", { cwd: home });
 	assert.equal(opened.ok, true, JSON.stringify(opened));
 	assert.equal(creation.meta.cwd, home);

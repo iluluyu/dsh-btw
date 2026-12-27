@@ -1,5 +1,14 @@
 # 本地验证记录
 
+## DSH 0.4.0-rc.1：兼容性与选段侧问
+
+发布版 0.1.3 在新宿主上能显示入口，但侧问因委派接口新增 childCtx 而无法发送，原生临时聊天因 Workspace 改为由默认环境提供主目录而无法开启。以下结果来自 0.2.0 发布前的修复版工作树和隔离 profile，使用合成消息及环回 SSE 模型。
+
+- `npm run check && npm test`：345 项通过。另跑 `node scripts/smoke-isolated.mjs`，验证工作区 / 无工作区、并行侧问、8 次原生会话开关及配置重载后的清理。
+- 从插件目录执行 `OUTLINE_DIR=../outline CHROME_BIN=chromium node scripts/smoke-on-demand-browser.mjs --selection`。通过插件管理器安装两个插件，拖选已完成的回复，点击原生工具条的[右栏查看](dsh-0.4.0-rc.1/web-selection.png)。[阅读、折叠和展开](dsh-0.4.0-rc.1/web-reading.png)未触发模型；明确发送后检查请求含选段、不含相邻消息，[同一侧栏显示最终回答](dsh-0.4.0-rc.1/web-reply.png)。关闭后检查本人会话与恢复记录消失。
+- 同一 Web 脚本分别不加参数及加 `--supplement`、`--scroll`、`--retry`，验证[按需引用](dsh-0.4.0-rc.1/on-demand.png)、[补读](dsh-0.4.0-rc.1/supplement.png)、[流式滚动](dsh-0.4.0-rc.1/scroll.png)、[重试思考](dsh-0.4.0-rc.1/retry.png)和关闭清理。`--native-race`、`--native-late-resume`、`--native-draft` 验证[等待时防误发](dsh-0.4.0-rc.1/pending.png)、[回收时拒绝迟到激活](dsh-0.4.0-rc.1/late.png)、12 轮工作区往返后[原生收发](dsh-0.4.0-rc.1/web-native.png)及[退出](dsh-0.4.0-rc.1/web-closed.png)。
+- Windows：核对 desktop profile 的两个插件运行文件。在隔离的 DSH_HOME、应用数据和 desktop profile 中安装相同构建，用 CDP 操作实际 Electron 窗口，完成[划词](dsh-0.4.0-rc.1/desktop-selection.png)、[右栏阅读](dsh-0.4.0-rc.1/desktop-reading.png)、[发送与回复](dsh-0.4.0-rc.1/desktop-reply.png)。另从新建会话进入原生临时聊天，实际发送并在同一会话确认[回复完成](dsh-0.4.0-rc.1/desktop-native.png)，[退出](dsh-0.4.0-rc.1/desktop-closed.png)后确认会话文件和两类恢复记录消失。未验证远程执行主机或外部模型。
+
 ## 退出清理：迟到的宿主激活
 
 - 保留原 10 秒清理断言。在隔离的 DSH `0.2.2-rc.5` 上，旧代码完成临时消息收发后退出，在原 Agent 已 dispose/idle、JSONL 尚未删除时，用宿主 `sessionController.resolveAgent(id)` 模拟迟到的 Web 激活。该调用成功恢复同一 ID，四次 `nativeClose` 都因会话仍存活拒绝删除，JSONL 与恢复记录留在原处。这个时序可重复触发相同超时；历史那一次未记录服务端错误，无法追认唯一原因。

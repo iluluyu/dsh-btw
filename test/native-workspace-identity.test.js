@@ -71,6 +71,24 @@ test("native workspace close preserves large inode precision without any message
 	});
 });
 
+test("0.4 cleanup verifies the default environment path and unindexed session ownership", async () => {
+	await fixture(async ({ registry, workspace, storage, record, verify, path }) => {
+		delete workspace.path;
+		workspace.defaultEnvironmentId = "env";
+		let directory = path + "-replaced";
+		registry.environments = { mainDirectory(id) { assert.equal(id, "env"); return directory; } };
+		const close = () => removeWorkspaceRegistration(storage, record, registry, verify);
+		await assert.rejects(close(), /身份改变/);
+		directory = path;
+		registry.resolveBySession = id => id === record.id ? workspace : undefined;
+		await assert.rejects(close(), /Session 引用/);
+		assert.equal(registry.get(workspace.id), workspace);
+		registry.resolveBySession = () => undefined;
+		await close();
+		assert.equal(registry.get(workspace.id), undefined);
+	});
+});
+
 test("large inode cleanup still refuses a replacement indistinguishable as a Number", async () => {
 	await fixture(async f => {
 		const before = f.ino(f.path);

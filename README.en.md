@@ -11,6 +11,7 @@ Side questions (`/btw`) and temporary chats for [DeepSeek Harness](https://githu
 ## Features
 
 - **Keep the main task running** — open a side chat anytime from the composer button or `/btw` with multi-turn support and live reasoning, kept out of the main session history.
+- **Read a selection in the sidebar** — select text in a completed message and choose **右栏查看** next to Quote. Reading makes no model request. When you send a question, only the selected passage is attached, not the rest of the source conversation. Selecting again replaces the pending passage and preserves your draft. Requires the host selection actions slot (tested with DSH 0.4.0-rc.1).
 - **Three entries, three layouts** — toggle the composer button, `/btw`, and top-right header entry independently and place each **above the composer**, in the **right sidebar**, or as a **floating window**; all three resume the active side chat with its draft intact.
 - **On-demand source context** — choose `none`, `recent`, `on-demand`, or `all`; on-demand searches the source conversation only when you send, lets the model read nearby messages if needed, and keeps used excerpts expandable.
 - **Insert back into the main draft** — select messages in btw and insert them into the source session's composer without overwriting or auto-sending.

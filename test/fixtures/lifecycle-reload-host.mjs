@@ -23,12 +23,12 @@ export function apply(ctx) {
 			await writeFile(join(path, 'user-sentinel'), 'keep');
 			return { ok: true, value: await withWorkspaces(async registry => {
 				const workspace = await registry.create(path, 'selected project');
-				return { workspaceId: workspace.id, cwd: workspace.path };
+				return { workspaceId: workspace.id, cwd: path };
 			}) };
 		}
 		if (method === 'archives') return { ok: true, value: await withWorkspaces(registry => [...registry.archivedSessionIds]) };
 		if (method === 'workspaces') return { ok: true, value: await withWorkspaces(registry => registry.list().map(workspace => ({
-			workspaceId: workspace.id, title: workspace.title, path: workspace.path, sessionIds: workspace.sessionIds,
+			workspaceId: workspace.id, title: workspace.title, sessionIds: workspace.sessionIds,
 		}))) };
 		assert.ok(method === 'restart' || method === 'recompose');
 		const entries = [...ctx.loader.entries()];

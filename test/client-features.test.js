@@ -3405,6 +3405,46 @@ function publicSidebar() {
 	};
 }
 
+test("native text actions isolate the reading sidebar and keep the draft across selections", async () => {
+	const surface = publicSidebar();
+	const env = await tempFixture({ sidebar: surface.right });
+	const side = () => env.render(env.registrations.get("btw"), { inline: true });
+	const action = env.registrations.get("btw-selection");
+	let cleared = 0, dismissed = 0;
+	const select = (text, sessionId = "origin") => env.render(action, {
+		sessionId, readText: () => text, clearSelection: () => cleared++, dismiss: () => dismissed++,
+	}).props.onClick();
+	select(null); select("  "); select("foreign", "another");
+	assert.deepEqual([cleared, dismissed], [0, 3]);
+	assert.equal(surface.rows().length, 0);
+	const dock = env.registrations.get("btw-ask");
+	env.render(env.registrations.get("btw-trigger"), projectProps()).props.onClick();
+	all(env.render(dock, projectProps()), n => n.type === "textarea")[0].props.onChange({ target: { value: "dock draft" } });
+	select("first");
+	assert.equal(all(side(), n => n.type === "blockquote")[0].children[0], "first");
+	all(side(), n => n.type === "textarea")[0].props.onChange({ target: { value: "question" } });
+	select("second");
+	assert.equal(all(side(), n => n.type === "textarea")[0].props.value, "question");
+	assert.equal(all(side(), n => n.type === "blockquote")[0].children[0], "second");
+	assert.equal(all(env.render(dock, projectProps()), n => n.type === "textarea")[0].props.value, "dock draft");
+	assert.equal(env.calls.some(([, method]) => ["open", "send"].includes(method)), false);
+	assert.equal(surface.rows().length, 1);
+	all(side(), n => n.props.className === "dsh-btw-go")[0].props.onClick();
+	await tick();
+	const open = env.calls.find(([, method]) => method === "open")[2];
+	assert.deepEqual([open.parentSessionId, open.contextMode, open.transcript], ["origin", "none", ""]);
+	assert.equal(env.calls.find(([, method]) => method === "send")[2].quote, "second");
+	select("x".repeat(48001));
+	all(side(), n => n.type === "textarea")[0].props.onChange({ target: { value: "follow-up" } });
+	assert.equal(all(side(), n => n.props.className === "dsh-btw-go")[0].props.disabled, true);
+	all(side(), n => n.type === "button" && n.children.includes("移除选段"))[0].props.onClick();
+	all(side(), n => n.props.className === "dsh-btw-go")[0].props.onClick();
+	await tick();
+	assert.deepEqual(env.calls.filter(([, method]) => method === "send").map(([, , payload]) => payload.quote), ["second", undefined]);
+	assert.equal(env.getInsertions(), 0);
+	env.cleanup();
+});
+
 test("each of the three entries opens in its own configured position and resumes an existing chat", async () => {
 	const entries = ["chip", "slash", "header"];
 	for (const mode of ["dock", "sidebar", "overlay"]) for (const [i, entry] of entries.entries()) {
